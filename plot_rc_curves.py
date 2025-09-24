@@ -20,7 +20,8 @@ import seaborn as sns
 from scipy.stats import boxcox, norm
 from sklearn.preprocessing import QuantileTransformer
 import sys
-from scipy.special import expit  
+from scipy.special import expit 
+import json 
 
 sns.set_theme()
 COLORS = list(mcolors.TABLEAU_COLORS)
@@ -69,7 +70,7 @@ def sirc(s1, s2, a, b, s1_max=1):
 
 def calculate_score_residual(
     logits, labels, features, weights, bias,
-    clean_set_features, clean_set_logits,
+    clean_set_features, clean_set_logits, vim_dim=64,
 ):
     scores_dict = {}
     residuals_dict = {}
@@ -79,8 +80,9 @@ def calculate_score_residual(
     weight_aug = np.concatenate([weights, bias_aug], axis=1)
     weight_norm = np.linalg.norm(weight_aug, axis=1)
 
+    print(vim_dim)
+
     # Prepare for some methods
-    vim_dim = 64
     in_d_sampled_features = clean_set_features
     in_d_sampled_logits = clean_set_logits
     w, b = weights, bias
@@ -250,10 +252,19 @@ def calculate_score_residual(
         PLOT_SYMBOL_DICT[method_name] = [3, "p", r"$RL_{geo-M}$", "solid"]
     return scores_dict, residuals_dict
 
-def read_data(dir, load_classifier_weight=False):
-    raw_logits = np.load(os.path.join(dir, "pred_logits.npy"))
-    labels = np.load(os.path.join(dir, "labels.npy"))
-    features = np.load(os.path.join(dir, "features.npy"))
+def read_data(dir, load_classifier_weight=False, is_memmap=False):
+    if not is_memmap:
+        raw_logits = np.load(os.path.join(dir, "logits.npy"))
+        labels = np.load(os.path.join(dir, "labels.npy"))
+        features = np.load(os.path.join(dir, "features.npy"))
+    else:
+        raw_logits = np.memmap(os.path.join(dir, "logits.npy"),
+                       dtype=np.float32, mode="r", shape=(850000, 1000))
+        labels = np.memmap(os.path.join(dir, "labels.npy"),
+                        dtype=np.float32, mode="r",  shape=(850000, ))
+        features = np.memmap(os.path.join(dir, "features.npy"),
+                        dtype=np.float32, mode="r",  shape=(850000, 2048))
+    
 
     if load_classifier_weight:
         last_layer_weights = np.load(os.path.join(dir, "last_layer_weights.npy"))
@@ -286,6 +297,44 @@ def select_RC_curve_points(coverage_array, risk_array, n_plot_points=40,  min_n_
     risk_plot.append(risk_array[min_n_samples])
     return coverage_plot, risk_plot
 
+def prepare_rc_curve_data(total_scores_dict, total_residuals_dict, save_path, method_name_list=None):
+
+    coverage_dict, risk_dict, rc_points_dict = {}, {}, {}
+
+    if method_name_list is None:
+        method_name_list = CF_METHOD_STR_LIST
+
+    plot_n_points = 10
+    min_num_samples = -10
+
+    for method_name in method_name_list:
+        coverage, sc_risk = RC_curve(
+            total_residuals_dict[method_name], total_scores_dict[method_name]
+        )
+        coverage_dict[method_name] = coverage.tolist()
+        risk_dict[method_name] = sc_risk.tolist()
+
+        x_plot, y_plot = select_RC_curve_points(
+            coverage, sc_risk, plot_n_points, min_num_samples
+        )
+    rc_points_dict[method_name] = {
+        "coverage": x_plot,
+        "risk": y_plot
+    }
+
+    save_data = {
+        "coverage_dict": coverage_dict,
+        "risk_dict": risk_dict,
+        "rc_points_dict": rc_points_dict
+    }
+    print(save_path)
+
+    with open(save_path, "w") as f:
+        json.dump(save_data, f, indent=2)
+
+    return save_data
+
+
 def plot_rc_curve_demo(total_scores_dict, total_residuals_dict, fig_name, method_name_list=None):
     coverage_dict, risk_dict = {}, {}
 
@@ -300,7 +349,7 @@ def plot_rc_curve_demo(total_scores_dict, total_residuals_dict, fig_name, method
         risk_dict[method_name] = sc_risk
 
     plot_n_points = 30
-    min_num_samples = -100
+    min_num_samples = -10
     save_path = fig_name
     line_width = 4
     markersize = 8
@@ -470,6 +519,80 @@ def apply_weight_normalization(theta, norm_type='sigmoid'):
         return torch.softmax(theta, dim=0)
     else:
         raise ValueError(f"Unknown normalization type: {norm_type}")
+    
+
+def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu', weight_norm='sigmoid', reg_lambda=1e-4):
+    """
+    Algorithm 1: Ensemble Selective Classification - Smooth Approximation
+    
+    Args:
+        scores_matrix: (N, K) matrix of base selector scores
+        y_true: (N,) array of selection labels (+1/-1)
+        beta: Temperature parameter for tanh approximation
+        lr: Learning rate
+        num_epochs: Number of training epochs
+        device: 'cpu' or 'cuda'
+        weight_norm: Weight normalization method ('sigmoid', 'l1', 'l2', 'linf')
+        reg_lambda: L2 regularization coefficient for omega weights
+    
+    Returns:
+        weights: (K,) array of ensemble weights
+        gamma: (K,) array of thresholds
+    """
+    X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
+    y = torch.from_numpy(y_true).float().to(device)         # (N,)
+    N, K = X.shape
+    
+    # Initialize parameters
+    if weight_norm == 'sigmoid':
+        theta = torch.zeros(K, device=device, requires_grad=True)  # For sigmoid weights
+    else:
+        theta = torch.ones(K, device=device, requires_grad=True)  # For norm-based weights
+    # gamma = torch.full((K,), 0.5, device=device, requires_grad=True)  # Thresholds initialized to 0.5
+    
+    optimizer = optim.Adam([theta], lr=lr)
+    
+    for epoch in range(num_epochs):
+        optimizer.zero_grad()
+        
+        # Compute ensemble weights using specified normalization
+        omega = apply_weight_normalization(theta, weight_norm)  # (K,)
+        
+        # Compute ensemble output using tanh approximation
+        # S(x_i) = sum_k omega_k * tanh((g_k(x_i) - gamma_k) / beta)
+        # tanh_scores = torch.tanh((X - gamma) / beta)  # (N, K)
+        S = X @ omega  # (N,)
+        
+        # Compute hinge loss
+        hinge_loss = torch.clamp(1 - y * S, min=0.0).mean()
+        
+        # 关键：L2正则化项 - 将权重拉向均匀分布 1/K
+        l2_reg = torch.sum((omega - 1.0/K)**2)
+        
+        # 总损失 = hinge损失 + L2正则化
+        loss = hinge_loss + reg_lambda * l2_reg
+        
+        loss.backward()
+        
+        # Clip gradients for stability
+        params_with_grad = [p for p in [theta] if p.grad is not None]
+        if params_with_grad:
+            torch.nn.utils.clip_grad_norm_(params_with_grad, max_norm=1.0)
+        
+        optimizer.step()
+        
+        if (epoch + 1) % 10 == 0:
+            print(f"Epoch {epoch+1}/{num_epochs}, Loss: {loss.item():.4f}")
+    
+    # Final weights and thresholds
+    final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
+
+    
+    print(f"Learned weights: {final_weights}")
+
+    
+    return final_weights
+
 
 def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_epochs=100, device='cpu', weight_norm='sigmoid', reg_lambda=1e-4):
     """
@@ -717,7 +840,7 @@ def train_ranking_surrogate(scores_matrix, y_true, lr=1e-3, num_epochs=1000, dev
         plt.grid(True, alpha=0.3)
         plt.savefig(os.path.join(save_root, "ranking_loss_curve.png"), dpi=300, bbox_inches='tight')
         plt.close()
-        print(f"Loss curve saved to: {os.path.join(save_root, 'ranking_loss_curve.png')}")
+        print(f"Loss curve saved to: {os.path.join(save_root, 'pairwise_ranking_loss_curve.png')}")
     
     return final_weights
 
@@ -903,23 +1026,56 @@ def main(args):
     torch.manual_seed(42)
     np.random.seed(42)  
     
-    save_root = os.path.join(".", 'Sinian', f"Cal-{args.cali_size}", 
+    save_root = os.path.join(f"{args.save_root}", f"{args.method}", f'{args.dataset_name}', f"Cal-{args.cali_size}", 
+                             f"reg_lambda_smooth-{args.reg_lambda_smooth}", f"ranking-{args.reg_lambda_ranking}", f"hybrid_{args.reg_lambda_hybrid}", f"linear_{args.reg_lambda_linear}",
                              f"beta_smooth-{args.beta_smooth}_beta_hybrid-{args.beta_hybrid}", 
                              f"method-all_methods", f"normalization-{args.normalization}",
                              f"weight_norm-{args.weight_norm}", f"optimizer-{args.optimizer}")
+
     
     # Create output directory
     os.makedirs(save_root, exist_ok=True)
-    sys.stdout = open(os.path.join(save_root, "log.txt"), 'w')
+    is_memmap = False
+    if args.dataset_name == "imagenet-c":
+        is_memmap = True
+
+    # sys.stdout = open(os.path.join(save_root, "log.txt"), 'w')
     
     # Load collected data
     load_data_root = args.data_dir
-    in_logits, in_labels, in_features, last_layer_weights, last_layer_bias = read_data(load_data_root, True)
+    in_logits, in_labels, in_features, last_layer_weights, last_layer_bias = read_data(load_data_root, True, is_memmap=is_memmap)
+    print(args.dataset_name)
     print("Shape Check: ", in_logits.shape, in_labels.shape, in_features.shape)
-    
     # Get calibration set indices
     in_set_length = in_features.shape[0]
-    cali_indices = np.random.choice(in_set_length, args.cali_size, replace=False)
+    all_indices = np.arange(in_set_length)
+
+   
+    shuffled_indices = np.random.permutation(all_indices)
+
+    eval_size = int(in_set_length * args.eval_size)
+    eval_indices = shuffled_indices[:eval_size]
+
+    val_size = int(in_set_length * 0.1)
+    val_indices = shuffled_indices[eval_size:eval_size + val_size]
+
+    cali_size_abs = int(in_set_length * args.cali_size)
+    cali_indices = shuffled_indices[eval_size + val_size : eval_size + val_size + cali_size_abs]
+
+    print(f"Eval size: {len(eval_indices)}")
+    print(f"Validation size: {len(val_indices)}")
+    print(f"Calibration size: {len(cali_indices)}")
+
+
+    mode = args.mode
+    if mode == "val":
+        to_use_indices = val_indices
+    else:
+        to_use_indices = eval_indices
+
+
+    vim_dim = min(in_logits.shape[1], in_features.shape[1]-1)
+    print(vim_dim)
     
     # Compute model predictions and ground truth (+1 / -1)
     base_model_preds = np.argmax(in_logits, axis=1)
@@ -927,46 +1083,69 @@ def main(args):
     
     cali_features = in_features[cali_indices, :]
     cali_logits = in_logits[cali_indices, :]
+    cali_labels = in_labels[cali_indices]
+
+    to_use_features = in_features[to_use_indices, :]
+    to_use_logits = in_logits[to_use_indices, :]
+    to_use_labels = in_labels[to_use_indices]
+
+    
+    
     
     # Calculate Scores and Residuals
-    in_scores_dict, in_residuals_dict = calculate_score_residual(
-        in_logits, in_labels, in_features, last_layer_weights, last_layer_bias,
-        clean_set_features=cali_features, clean_set_logits=cali_logits
+    cali_scores_dict, _ = calculate_score_residual(
+        cali_logits, cali_labels, cali_features, last_layer_weights, last_layer_bias,
+        clean_set_features=cali_features, clean_set_logits=cali_logits, vim_dim=vim_dim
+    )
+    eval_scores_dict, eval_residuals_dict = calculate_score_residual(
+        to_use_logits, to_use_labels, to_use_features, last_layer_weights, last_layer_bias,
+        clean_set_features=cali_features, clean_set_logits=cali_logits, vim_dim=vim_dim
     )
     
     # Build the Ensemble Aggregator
-    methods_for_ensemble = list(in_scores_dict.keys())
+    methods_for_ensemble = list(eval_scores_dict.keys())
     print("Methods for ensemble:", methods_for_ensemble)
     
     # Build the raw scores matrix (N × K)
-    scores_raw = np.stack([in_scores_dict[m] for m in methods_for_ensemble], axis=1)  # (N, K)
-    
-    # Normalize scores - only sigmoid and minmax methods
+    scores_raw = np.stack([cali_scores_dict[m] for m in methods_for_ensemble], axis=1)
     if args.normalization == "sigmoid":
-        print("Using sigmoid normalization")
-        scores_matrix_normalized = 1 / (1 + np.exp(-scores_raw))  # Sigmoid normalization
+        scores_matrix_normalized = 1 / (1 + np.exp(-scores_raw))
         scores_matrix = scores_raw
+        norm_params = None
     elif args.normalization == "guanchen":
         med = np.median(scores_raw, axis=0, keepdims=True)
-        mad = 1.4826 * np.median(np.abs(scores_raw- med), axis=0,
-                                keepdims=True) + 1e-6
-        mad = np.clip(mad, 1e-3, None)     
-        scores_mad  = (scores_raw - med) /(mad)
-        
-                  
-        scores_matrix_normalized = expit(scores_mad)              
+        mad = 1.4826 * np.median(np.abs(scores_raw - med), axis=0, keepdims=True) + 1e-6
+        mad = np.clip(mad, 1e-3, None)
+        scores_mad = (scores_raw - med) / mad
+        scores_matrix_normalized = expit(scores_mad)
         scores_matrix = scores_raw
+        norm_params = (med, mad)
     else:  # minmax
-        print("Using minmax normalization")
         mins = scores_raw.min(axis=0, keepdims=True)
         maxs = scores_raw.max(axis=0, keepdims=True)
         denom = (maxs - mins) + 1e-8
-        scores_matrix_normalized = (scores_raw - mins) / denom  # Min-max normalization
+        scores_matrix_normalized = (scores_raw - mins) / denom
         scores_matrix = scores_raw
-    
-    X_calib_normalized = scores_matrix_normalized[cali_indices, :]
-    X_calib = scores_raw[cali_indices, :]
+        norm_params = (mins, denom)
+
+    X_calib = scores_matrix
+    X_calib_normalized = scores_matrix_normalized
     y_calib = y_true[cali_indices]
+
+    scores_raw_eval = np.stack([eval_scores_dict[m] for m in methods_for_ensemble], axis=1)
+    
+
+    if args.normalization == "sigmoid":
+        X_eval_normalized = 1 / (1 + np.exp(-scores_raw_eval))
+    elif args.normalization == "guanchen":
+        med, mad = norm_params
+        X_eval_normalized = expit((scores_raw_eval - med) / mad)
+    else:  # minmax
+        mins, denom = norm_params
+        X_eval_normalized = (scores_raw_eval - mins) / denom
+
+    X_eval = scores_raw_eval
+    
     
     print(f"After normalization, X_calib ranges in [{X_calib_normalized.min():.3f}, {X_calib_normalized.max():.3f}]")
     print(f"Number of +1 labels: {np.sum(y_calib == 1)}")
@@ -979,118 +1158,164 @@ def main(args):
     print("="*80)
     
     # Method 1: Smooth Approximation (Algorithm 1)
-    print("\nTraining ensemble using smooth approximation (Algorithm 1)...")
-    weights_smooth, gamma_smooth = train_smooth_approximation(
-        X_calib_normalized if args.normalization != "minmax" else X_calib,
-        y_calib, 
-        beta=args.beta_smooth   ,
-        lr=args.ensemble_lr, 
-        num_epochs=args.ensemble_epochs, 
-        device=args.device,
-        weight_norm=args.weight_norm,
-        reg_lambda=args.reg_lambda
-    )
-    
-    # Save weights and thresholds
-    np.savetxt(f"{save_root}/weights_smooth.csv", weights_smooth, delimiter=",")
-    np.savetxt(f"{save_root}/gamma_smooth.csv", gamma_smooth, delimiter=",")
-    
-    # Compute ensemble scores
-    ensemble_scores_smooth = np.tanh((scores_matrix_normalized - gamma_smooth) / args.beta_smooth) @ weights_smooth
+    if args.method in ["all", "smooth"]:
+        print("\nTraining ensemble using smooth approximation (Algorithm 1)...")
+        weights_smooth, gamma_smooth = train_smooth_approximation(
+            X_calib_normalized if args.normalization != "minmax" else X_calib,
+            y_calib, 
+            beta=args.beta_smooth,
+            lr=args.ensemble_lr, 
+            num_epochs=args.ensemble_epochs, 
+            device=args.device,
+            weight_norm=args.weight_norm,
+            reg_lambda=args.reg_lambda_smooth
+        )
+        
+        # Save weights and thresholds
+        np.savetxt(f"{save_root}/weights_smooth.csv", weights_smooth, delimiter=",")
+        np.savetxt(f"{save_root}/gamma_smooth.csv", gamma_smooth, delimiter=",")
+        
+        # Compute ensemble score
+        ensemble_scores_smooth = np.tanh((X_eval_normalized - gamma_smooth) / args.beta_smooth) @ weights_smooth
 
-    # Add to results
-    in_scores_dict["ensemble_smooth"] = ensemble_scores_smooth
-    in_residuals_dict["ensemble_smooth"] = calculate_residual(base_model_preds, in_labels)
-    if "ensemble_smooth" not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append("ensemble_smooth")
-        PLOT_SYMBOL_DICT["ensemble_smooth"] = [2, "x", r"$Ensemble_{smooth}$", "solid"]
-    
+        # Add to results
+        eval_scores_dict["ensemble_smooth"] = ensemble_scores_smooth
+        eval_residuals_dict["ensemble_smooth"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+        if "ensemble_smooth" not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append("ensemble_smooth")
+            PLOT_SYMBOL_DICT["ensemble_smooth"] = [2, "x", r"$Ensemble_{smooth-hinge}$", "solid"]
+        
     # Method 2: Ranking Surrogate Loss (Algorithm 3)
-    print("\nTraining ensemble using ranking surrogate loss (Algorithm 3)...")
-    weights_ranking = train_ranking_surrogate(
-        X_calib_normalized,  # Must be normalized to [0,1]
-        y_calib,
-        lr=args.ensemble_lr,
-        num_epochs=args.ensemble_epochs,
-        device=args.device,
-        save_root=save_root,
-        weight_norm=args.weight_norm,
-        optimizer_type=args.optimizer,
-        reg_lambda=args.reg_lambda
-    )
+    if args.method in ["all", "ranking"]:
+        print("\nTraining ensemble using ranking surrogate loss (Algorithm 3)...")
+        weights_ranking = train_ranking_surrogate(
+            X_calib_normalized,  # Must be normalized to [0,1]
+            y_calib,
+            lr=args.ensemble_lr,
+            num_epochs=args.ensemble_epochs,
+            device=args.device,
+            save_root=save_root,
+            weight_norm=args.weight_norm,
+            optimizer_type=args.optimizer,
+            reg_lambda=args.reg_lambda_ranking
+        )
+        
+        # Save weights and thresholds
+        np.savetxt(f"{save_root}/weights_ranking.csv", weights_ranking, delimiter=",")
+        
+        # Compute ensemble scores using the learned scoring function
+        # S(x) = sum_k ω_k (g_k(x) - γ_k)
+        ensemble_scores_ranking = X_eval_normalized @ weights_ranking
+        
+        # Add to results for RC curve generation
+        eval_scores_dict["ensemble_ranking"] = ensemble_scores_ranking
+        eval_residuals_dict["ensemble_ranking"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+        if "ensemble_ranking" not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append("ensemble_ranking")
+            PLOT_SYMBOL_DICT["ensemble_ranking"] = [6, "s", r"$Ensemble_{pairwise-ranking}$", "solid"]
+
+    if args.method in ["all", "linear"]:
+        print("\nTraining ensemble using ranking surrogate loss (Algorithm 3)...")
+        weights_linear = train_linear_combination(
+            X_calib_normalized if args.normalization != "minmax" else X_calib,
+            y_calib, 
+            lr=args.ensemble_lr, 
+            num_epochs=args.ensemble_epochs, 
+            device=args.device,
+            weight_norm=args.weight_norm,
+            reg_lambda=args.reg_lambda_linear
+        )
+        
+        # Save weights and thresholds
+        np.savetxt(f"{save_root}/weights_linear.csv", weights_linear, delimiter=",")
+        
+        # Compute ensemble scores using the learned scoring function
+        # S(x) = sum_k ω_k (g_k(x) - γ_k)
+        ensemble_scores_linear = X_eval_normalized @ weights_linear
+        
+        # Add to results for RC curve generation
+        eval_scores_dict["ensemble_linear"] = ensemble_scores_linear
+        eval_residuals_dict["ensemble_linear"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+        if "ensemble_linear" not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append("ensemble_linear")
+            PLOT_SYMBOL_DICT["ensemble_linear"] = [6, "s", r"$Ensemble_{linear-combination}$", "solid"]
+
+    if args.method in ["all", "hybrid"]:
     
-    # Save weights and thresholds
-    np.savetxt(f"{save_root}/weights_ranking.csv", weights_ranking, delimiter=",")
-    
-    # Compute ensemble scores using the learned scoring function
-    # S(x) = sum_k ω_k (g_k(x) - γ_k)
-    ensemble_scores_ranking = scores_matrix_normalized @ weights_ranking
-    
-    # Add to results for RC curve generation
-    in_scores_dict["ensemble_ranking"] = ensemble_scores_ranking
-    in_residuals_dict["ensemble_ranking"] = calculate_residual(base_model_preds, in_labels)
-    if "ensemble_ranking" not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append("ensemble_ranking")
-        PLOT_SYMBOL_DICT["ensemble_ranking"] = [6, "s", r"$Ensemble_{ranking}$", "solid"]
-    
-    # Method 3: Hybrid Smooth-Ranking (Algorithm 4)
-    print("\nTraining ensemble using hybrid smooth-ranking method (Algorithm 4)...")
-    weights_hybrid, gamma_hybrid = train_hybrid_smooth_ranking(
-        X_calib_normalized,  # Must be normalized to [0,1]
-        y_calib,
-        beta=args.beta_hybrid,
-        lr=args.ensemble_lr,
-        num_epochs=args.ensemble_epochs,
-        device=args.device,
-        save_root=save_root,
-        weight_norm=args.weight_norm,
-        optimizer_type=args.optimizer,
-        alpha=0.5,  # Not used but kept for compatibility
-        reg_lambda=args.reg_lambda
-    )
-    
-    # Save weights and thresholds
-    np.savetxt(f"{save_root}/weights_hybrid.csv", weights_hybrid, delimiter=",")
-    np.savetxt(f"{save_root}/gamma_hybrid.csv", gamma_hybrid, delimiter=",")
-    
-    # Compute ensemble scores using the learned scoring function with tanh transformation
-    # S(x) = tanh((g_k(x) - γ_k) / β) @ ω_k
-    ensemble_scores_hybrid = np.tanh((scores_matrix_normalized - gamma_hybrid) / args.beta_hybrid) @ weights_hybrid
-    
-    # Add to results for RC curve generation
-    in_scores_dict["ensemble_hybrid"] = ensemble_scores_hybrid
-    in_residuals_dict["ensemble_hybrid"] = calculate_residual(base_model_preds, in_labels)
-    if "ensemble_hybrid" not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append("ensemble_hybrid")
-        PLOT_SYMBOL_DICT["ensemble_hybrid"] = [8, "^", r"$Ensemble_{hybrid}$", "dashed"]
-    
-    # Generate RC curve with all available methods for comprehensive comparison
-    # Always include all base methods and any trained ensemble methods
+        # Method 3: Hybrid Smooth-Ranking (Algorithm 4)
+        print("\nTraining ensemble using hybrid smooth-ranking method (Algorithm 4)...")
+        weights_hybrid, gamma_hybrid = train_hybrid_smooth_ranking(
+            X_calib_normalized,  # Must be normalized to [0,1]
+            y_calib,
+            beta=args.beta_hybrid,
+            lr=args.ensemble_lr,
+            num_epochs=args.ensemble_epochs,
+            device=args.device,
+            save_root=save_root,
+            weight_norm=args.weight_norm,
+            optimizer_type=args.optimizer,
+            alpha=0.5,  # Not used but kept for compatibility
+            reg_lambda=args.reg_lambda_hybrid
+        )
+        
+        # Save weights and thresholds
+        np.savetxt(f"{save_root}/weights_hybrid.csv", weights_hybrid, delimiter=",")
+        np.savetxt(f"{save_root}/gamma_hybrid.csv", gamma_hybrid, delimiter=",")
+        
+        # Compute ensemble scores using the learned scoring function with tanh transformation
+        # S(x) = tanh((g_k(x) - γ_k) / β) @ ω_k
+        ensemble_scores_hybrid = np.tanh((X_eval_normalized - gamma_hybrid) / args.beta_hybrid) @ weights_hybrid
+        
+        # Add to results for RC curve generation
+        eval_scores_dict["ensemble_hybrid"] = ensemble_scores_hybrid
+        eval_residuals_dict["ensemble_hybrid"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+        if "ensemble_hybrid" not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append("ensemble_hybrid")
+            PLOT_SYMBOL_DICT["ensemble_hybrid"] = [8, "^", r"$Ensemble_{smooth-ranking}$", "dashed"]
+        
+        # Generate RC curve with all available methods for comprehensive comparison
+        # Always include all base methods and any trained ensemble methods
     method_name_list = CF_METHOD_STR_LIST.copy()
     
     # Add any ensemble methods that were trained but might not be in CF_METHOD_STR_LIST
-    ensemble_methods = ["ensemble_smooth", "ensemble_ranking", "ensemble_hybrid"]
+    if args.method == "all":
+        ensemble_methods = ["ensemble_smooth", "ensemble_ranking", "ensemble_hybrid", "ensemble_linear"]
+    elif args.method == "hybrid":
+        ensemble_methods = ["ensemble_hybrid"]
+    elif args.method == "smooth":
+        ensemble_methods = ["ensemble_smooth"]
+    elif args.method == "ranking":
+        ensemble_methods = ["ensemble_ranking"]
+    elif args.method == "linear":
+        ensemble_methods = ["ensemble_linear"]
     for ensemble_method in ensemble_methods:
-        if ensemble_method in in_scores_dict and ensemble_method not in method_name_list:
+        if ensemble_method in eval_scores_dict and ensemble_method not in method_name_list:
             method_name_list.append(ensemble_method)
     
     print(f"Methods included in RC curve: {method_name_list}")
     
     # Generate RC curve
-    fig_name = "RC-test.png"
+    fig_name = f"{args.dataset_name}-RC-test.json"
     save_path = os.path.join(save_root, fig_name)
-    coverage_dict, residual_dict = plot_rc_curve_demo(
-        in_scores_dict, in_residuals_dict, save_path,
+    save_data = prepare_rc_curve_data(
+        eval_scores_dict, eval_residuals_dict, save_path,
         method_name_list=method_name_list
     )
     
     # Calculate AURC
+    fig_name = f"{args.dataset_name}-RC-test.png"
+    save_path = os.path.join(save_root, fig_name)
+    coverage_dict, residual_dict = plot_rc_curve_demo(
+        eval_scores_dict, eval_residuals_dict, save_path,
+        method_name_list=method_name_list
+    )
     alphas = [0.1, 0.5, 1]
     aurc_res_dict = {"alpha": alphas}
     for method_name in method_name_list:
         coverage_array, residual_array = coverage_dict[method_name], residual_dict[method_name]
         aurc_partial_list = calc_aurc_coverage(coverage_array, residual_array, alphas)
         aurc_res_dict[method_name] = format_float_list(aurc_partial_list)
+
     
     save_aurc_dir = os.path.join(save_root, "AURC.csv")
     df = pd.DataFrame.from_dict(aurc_res_dict).T
@@ -1107,9 +1332,14 @@ if __name__ == "__main__":
         help="Folder where the collected logits data are located."
     )
     parser.add_argument(
-        "--cali_size", dest="cali_size", type=int,
-        default=500,
+        "--cali_size", dest="cali_size", type=float,
+        default=0.5,
         help="Calibration data size used to determine the OOD score hyperparams."
+    )
+    parser.add_argument(
+        "--eval_size", dest="eval_size", type=float,
+        default=0.4,
+        help="Evaluation data size used to determine the OOD score hyperparams."
     )
     parser.add_argument(
         "--beta_smooth", type=float, default=1.0,
@@ -1124,15 +1354,15 @@ if __name__ == "__main__":
         help="Learning rate for ensemble aggregator training."
     )
     parser.add_argument(
-        "--ensemble_epochs", type=int, default=9600, 
+        "--ensemble_epochs", type=int, default=10000, 
         help="Number of epochs for ensemble aggregator training."
     )
     parser.add_argument(
-        "--device", type=str, default="cpu", 
+        "--device", type=str, default="cuda", 
         help="Device for training (cpu or cuda)."
     )
     parser.add_argument(
-        "--normalization", type=str, default="minmax", choices=["minmax", "sigmoid", "guanchen"],
+        "--normalization", type=str, default="guanchen", choices=["minmax", "sigmoid", "guanchen"],
         help="Normalization method"
     )
     parser.add_argument(
@@ -1145,9 +1375,32 @@ if __name__ == "__main__":
         help="Optimizer type for ranking method. Recommendations: adamw (robust), lbfgs (fast convergence), rmsprop (stable)"
     )
     parser.add_argument(
-        "--reg_lambda", type=float, default=1e-4,
+        "--reg_lambda_smooth", type=float, default=1e-4,
         help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
     )
+    parser.add_argument(
+        "--reg_lambda_ranking", type=float, default=1e-4,
+        help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
+    )
+    parser.add_argument(
+        "--reg_lambda_hybrid", type=float, default=1e-4,
+        help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
+    )
+    parser.add_argument(
+        "--reg_lambda_linear", type=float, default=1e-4,
+        help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
+    )
+    parser.add_argument(
+        "--dataset_name", type=str, default="imagenet")
+    parser.add_argument(
+        "--mode", type=str, default="val")
+    parser.add_argument(
+        "--method", type =str, default="all"
+    )
+    parser.add_argument(
+        "--save_root", type =str, default="DATASET_RESULT"
+    )
+
 
     args = parser.parse_args()
     
