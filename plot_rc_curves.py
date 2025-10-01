@@ -20,9 +20,10 @@ import seaborn as sns
 from scipy.stats import boxcox, norm
 from sklearn.preprocessing import QuantileTransformer
 import sys
+from torch.utils.data import DataLoader, TensorDataset, WeightedRandomSampler
 from scipy.special import expit 
 import json 
-
+import pickle
 sns.set_theme()
 COLORS = list(mcolors.TABLEAU_COLORS)
 CF_METHOD_STR_LIST = []
@@ -70,8 +71,14 @@ def sirc(s1, s2, a, b, s1_max=1):
 
 def calculate_score_residual(
     logits, labels, features, weights, bias,
-    clean_set_features, clean_set_logits, vim_dim=64,
+    clean_set_features, clean_set_logits, vim_dim=64, function_list=None
 ):
+
+    if function_list is None:
+            function_list = [
+                "max_logit", "max_sr", "doctor", "entropy",
+                "vim", "sirc", "energy", "knn", "raw_margin", "geo_margin"
+            ]
     scores_dict = {}
     residuals_dict = {}
 
@@ -80,7 +87,7 @@ def calculate_score_residual(
     weight_aug = np.concatenate([weights, bias_aug], axis=1)
     weight_norm = np.linalg.norm(weight_aug, axis=1)
 
-    print(vim_dim)
+    print("1", vim_dim)
 
     # Prepare for some methods
     in_d_sampled_features = clean_set_features
@@ -89,167 +96,186 @@ def calculate_score_residual(
     u = -np.matmul(pinv(w), b)
 
     # --- Method: max_logit ---
-    logits_tensor = torch.from_numpy(logits).to(dtype=torch.float)
-    max_logit_scores = np.amax(logits, axis=1)
-    max_logit_pred = np.argmax(logits, axis=1)
-    max_logit_residuals = calculate_residual(max_logit_pred, labels)
-    method_name = "max_logit"
-    scores_dict[method_name] = max_logit_scores
-    residuals_dict[method_name] = max_logit_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [1, None, r"$RL_{max}$", "dashed"]
+    if "max_logit" in function_list:
+        logits_tensor = torch.from_numpy(logits).to(dtype=torch.float)
+        max_logit_scores = np.amax(logits, axis=1)
+        max_logit_pred = np.argmax(logits, axis=1)
+        max_logit_residuals = calculate_residual(max_logit_pred, labels)
+        method_name = "max_logit"
+        scores_dict[method_name] = max_logit_scores
+        residuals_dict[method_name] = max_logit_residuals
+        if method_name not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append(method_name)
+            PLOT_SYMBOL_DICT[method_name] = [1, None, r"$RL_{max}$", "dashed"]
 
     # --- Method: max_sr ---
-    sr = torch.softmax(logits_tensor, dim=1)
-    max_sr_scores = torch.amax(sr, dim=1).numpy()
-    max_sr_pred = max_logit_pred
-    max_sr_residuals = calculate_residual(max_sr_pred, labels)
-    method_name = "max_sr"
-    scores_dict[method_name] = max_sr_scores
-    residuals_dict[method_name] = max_sr_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [0, "o", r"$SR_{max}$", "solid"]
+    if "max_sr" in function_list:
+        sr = torch.softmax(logits_tensor, dim=1)
+        max_sr_scores = torch.amax(sr, dim=1).numpy()
+        max_sr_pred = max_logit_pred
+        max_sr_residuals = calculate_residual(max_sr_pred, labels)
+        method_name = "max_sr"
+        scores_dict[method_name] = max_sr_scores
+        residuals_dict[method_name] = max_sr_residuals
+        if method_name not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append(method_name)
+            PLOT_SYMBOL_DICT[method_name] = [0, "o", r"$SR_{max}$", "solid"]
 
     # --- Method: doctor ---
-    gx_hat_sqrt = torch.linalg.norm(sr, dim=1, ord=2)
-    gx_hat = gx_hat_sqrt ** 2
-    doctor_scores = - (torch.ones_like(gx_hat) - gx_hat) / gx_hat
-    doctor_scores = doctor_scores.numpy()
-    doctor_residuals = max_logit_residuals
-    method_name = "doctor"
-    scores_dict[method_name] = doctor_scores
-    residuals_dict[method_name] = doctor_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [1, None, r"$SR_{doctor}$", "solid"]
+    if "doctor" in function_list:
+        gx_hat_sqrt = torch.linalg.norm(sr, dim=1, ord=2)
+        gx_hat = gx_hat_sqrt ** 2
+        doctor_scores = - (torch.ones_like(gx_hat) - gx_hat) / gx_hat
+        doctor_scores = doctor_scores.numpy()
+        doctor_residuals = max_logit_residuals
+        method_name = "doctor"
+        scores_dict[method_name] = doctor_scores
+        residuals_dict[method_name] = doctor_residuals
+        if method_name not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append(method_name)
+            PLOT_SYMBOL_DICT[method_name] = [1, None, r"$SR_{doctor}$", "solid"]
 
     # --- Method: entropy ---
-    entropy_scores = sstats.entropy(sr.cpu().numpy(), axis=1) * (-1)
-    entropy_residuals = max_logit_residuals
-    method_name = "entropy"
-    scores_dict[method_name] = entropy_scores
-    residuals_dict[method_name] = entropy_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [2, None, r"$SR_{ent}$", "solid"]
+    if "entropy" in function_list:
+        entropy_scores = sstats.entropy(sr.cpu().numpy(), axis=1) * (-1)
+        entropy_residuals = max_logit_residuals
+        method_name = "entropy"
+        scores_dict[method_name] = entropy_scores
+        residuals_dict[method_name] = entropy_residuals
+        if method_name not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append(method_name)
+            PLOT_SYMBOL_DICT[method_name] = [2, None, r"$SR_{ent}$", "solid"]
 
     # --- Method: vim_residual ---
-    ec = EmpiricalCovariance(assume_centered=True)
-    ec.fit(in_d_sampled_features - u)
-    eig_vals, eigen_vectors = np.linalg.eig(ec.covariance_)
-    NS = np.ascontiguousarray(
-        (eigen_vectors.T[np.argsort(eig_vals * -1)[vim_dim:]]).T)
-    vim_res_scores = (-1) * np.linalg.norm(np.matmul(features - u, NS), axis=-1)
-    vim_res_residuals = max_logit_residuals
-    method_name = "vim_residual"
-    scores_dict[method_name] = vim_res_scores
-    residuals_dict[method_name] = vim_res_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [5, None, r"$Vim_{res}$", "dashed"]
+    # if "vim_residual" in function_list:
+    #     ec = EmpiricalCovariance(assume_centered=True)
+    #     ec.fit(in_d_sampled_features - u)
+    #     eig_vals, eigen_vectors = np.linalg.eig(ec.covariance_)
+    #     NS = np.ascontiguousarray(
+    #         (eigen_vectors.T[np.argsort(eig_vals * -1)[vim_dim:]]).T)
+    #     vim_res_scores = (-1) * np.linalg.norm(np.matmul(features - u, NS), axis=-1)
+        # vim_res_residuals = max_logit_residuals
+        # method_name = "vim_residual"
+        # scores_dict[method_name] = vim_res_scores
+        # residuals_dict[method_name] = vim_res_residuals
+        # if method_name not in CF_METHOD_STR_LIST:
+        #     CF_METHOD_STR_LIST.append(method_name)
+        #     PLOT_SYMBOL_DICT[method_name] = [5, None, r"$Vim_{res}$", "dashed"]
     
     # --- Method: vim ---
-    vlogit_id_train = np.linalg.norm(np.matmul(in_d_sampled_features-u, NS), axis=-1)
-    alpha = in_d_sampled_logits.max(axis=-1).mean() / vlogit_id_train.mean()
-    vlogit_id_val = np.linalg.norm(np.matmul(features-u, NS), axis=-1) * alpha
-    energy_id_val = logsumexp(logits, axis=-1)
-    vim_scores = -vlogit_id_val + energy_id_val
-    vim_residuals = max_logit_residuals
-    method_name = "vim"
-    scores_dict[method_name] = vim_scores
-    residuals_dict[method_name] = vim_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [6, None, r"$ViM$", "dashed"]
+    if "vim" in function_list:
+        ec = EmpiricalCovariance(assume_centered=True)
+        ec.fit(in_d_sampled_features - u)
+        eig_vals, eigen_vectors = np.linalg.eig(ec.covariance_)
+        NS = np.ascontiguousarray(
+            (eigen_vectors.T[np.argsort(eig_vals * -1)[vim_dim:]]).T)
+        vim_res_scores = (-1) * np.linalg.norm(np.matmul(features - u, NS), axis=-1)
+        vlogit_id_train = np.linalg.norm(np.matmul(in_d_sampled_features-u, NS), axis=-1)
+        alpha = in_d_sampled_logits.max(axis=-1).mean() / vlogit_id_train.mean()
+        vlogit_id_val = np.linalg.norm(np.matmul(features-u, NS), axis=-1) * alpha
+        energy_id_val = logsumexp(logits, axis=-1)
+        vim_scores = -vlogit_id_val + energy_id_val
+        vim_residuals = max_logit_residuals
+        method_name = "vim"
+        scores_dict[method_name] = vim_scores
+        residuals_dict[method_name] = vim_residuals
+        if method_name not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append(method_name)
+            PLOT_SYMBOL_DICT[method_name] = [6, None, r"$ViM$", "dashed"]
     
     # --- Method: sirc ---
-    s2_mean, s2_std = np.mean(vim_res_scores), np.std(vim_res_scores)
-    a, b = get_sirc_params(s2_mean, s2_std)
-    sirc_scores = sirc(
-        max_sr_scores, vim_res_scores, a, b, s1_max=1
-    )
-    sirc_residuals = max_logit_residuals
-    method_name = "sirc"
-    scores_dict[method_name] = sirc_scores
-    residuals_dict[method_name] = sirc_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [7, None, r"$SIRC$", "solid"]
+    if "sirc" in function_list:
+        s2_mean, s2_std = np.mean(vim_res_scores), np.std(vim_res_scores)
+        a, b = get_sirc_params(s2_mean, s2_std)
+        sirc_scores = sirc(
+            max_sr_scores, vim_res_scores, a, b, s1_max=1
+        )
+        sirc_residuals = max_logit_residuals
+        method_name = "sirc"
+        scores_dict[method_name] = sirc_scores
+        residuals_dict[method_name] = sirc_residuals
+        if method_name not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append(method_name)
+            PLOT_SYMBOL_DICT[method_name] = [7, None, r"$SIRC$", "solid"]
 
     # --- Method: knn ---
-    K = 2
-    knn_feats = F.normalize(
-        torch.from_numpy(clean_set_features).to(dtype=torch.float), dim=-1, p=2
-    ).cpu().numpy()
-    index = faiss.IndexFlatL2(knn_feats.shape[-1])
-    index.add(knn_feats)
-    normed_features = F.normalize(
-        torch.from_numpy(features).to(dtype=torch.float), dim=-1, p=2
-    ).cpu().numpy()
-    D, _ = index.search(normed_features, K)
-    knn_uncertainty = torch.tensor(D[:, -1])
-    knn_scores = -1 * knn_uncertainty.numpy()
-    knn_residuals = max_logit_residuals
-    method_name = "knn"
-    scores_dict[method_name] = knn_scores
-    residuals_dict[method_name] = knn_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [8, None, r"$KNN$", "dashed"]
+    if "knn" in function_list:
+        K = 2
+        knn_feats = F.normalize(
+            torch.from_numpy(clean_set_features).to(dtype=torch.float), dim=-1, p=2
+        ).cpu().numpy()
+        index = faiss.IndexFlatL2(knn_feats.shape[-1])
+        index.add(knn_feats)
+        normed_features = F.normalize(
+            torch.from_numpy(features).to(dtype=torch.float), dim=-1, p=2
+        ).cpu().numpy()
+        D, _ = index.search(normed_features, K)
+        knn_uncertainty = torch.tensor(D[:, -1])
+        knn_scores = -1 * knn_uncertainty.numpy()
+        knn_residuals = max_logit_residuals
+        method_name = "knn"
+        scores_dict[method_name] = knn_scores
+        residuals_dict[method_name] = knn_residuals
+        if method_name not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append(method_name)
+            PLOT_SYMBOL_DICT[method_name] = [8, None, r"$KNN$", "dashed"]
 
     # --- Method: energy ---
-    energy_score = torch.logsumexp(
-        torch.from_numpy(logits).to(dtype=torch.float), 
-    dim=-1).numpy()
-    energy_residuals = max_logit_residuals
-    method_name = "energy"
-    scores_dict[method_name] = energy_score
-    residuals_dict[method_name] = energy_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [9, None, r"$Energy$", "dashed"]
+    if "energy" in function_list:
+        energy_score = torch.logsumexp(
+            torch.from_numpy(logits).to(dtype=torch.float), 
+        dim=-1).numpy()
+        energy_residuals = max_logit_residuals
+        method_name = "energy"
+        scores_dict[method_name] = energy_score
+        residuals_dict[method_name] = energy_residuals
+        if method_name not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append(method_name)
+            PLOT_SYMBOL_DICT[method_name] = [9, None, r"$Energy$", "dashed"]
 
     # --- Method: ReAct ---
-    c = np.quantile(clean_set_features, 0.9)
-    react_features = np.clip(features, a_min=None, a_max=c)
-    react_logits = react_features @ weights.T + bias
-    react_energy_score = torch.logsumexp(
-        torch.from_numpy(react_logits).to(dtype=torch.float), 
-    dim=-1).numpy()
-    react_residuals = max_logit_residuals
-    method_name = "ReAct"
-    scores_dict[method_name] = react_energy_score
-    residuals_dict[method_name] = react_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [0, None, r"$ReAct$", "dashed"]
+    # if "ReAct" in function_list:
+    #     c = np.quantile(clean_set_features, 0.9)
+    #     react_features = np.clip(features, a_min=None, a_max=c)
+    #     react_logits = react_features @ weights.T + bias
+    #     react_energy_score = torch.logsumexp(
+    #         torch.from_numpy(react_logits).to(dtype=torch.float), 
+    #     dim=-1).numpy()
+    #     react_residuals = max_logit_residuals
+    #     method_name = "ReAct"
+    #     scores_dict[method_name] = react_energy_score
+    #     residuals_dict[method_name] = react_residuals
+    #     if method_name not in CF_METHOD_STR_LIST:
+    #         CF_METHOD_STR_LIST.append(method_name)
+    #         PLOT_SYMBOL_DICT[method_name] = [0, None, r"$ReAct$", "dashed"]
 
     # --- Method: raw_margin ---
-    values, indices = torch.topk(logits_tensor, 2, axis=1)
-    raw_margin_scores = (values[:, 0] - values[:, 1]).cpu().numpy()
-    raw_margin_pred = max_logit_pred
-    raw_margin_residuals = calculate_residual(raw_margin_pred, labels)
-    method_name = "raw_margin"
-    scores_dict[method_name] = raw_margin_scores
-    residuals_dict[method_name] = raw_margin_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [4, "p", r"$RL_{conf-M}$", "solid"]
+    if "raw_margin" in function_list:
+        values, indices = torch.topk(logits_tensor, 2, axis=1)
+        raw_margin_scores = (values[:, 0] - values[:, 1]).cpu().numpy()
+        raw_margin_pred = max_logit_pred
+        raw_margin_residuals = calculate_residual(raw_margin_pred, labels)
+        method_name = "raw_margin"
+        scores_dict[method_name] = raw_margin_scores
+        residuals_dict[method_name] = raw_margin_residuals
+        if method_name not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append(method_name)
+            PLOT_SYMBOL_DICT[method_name] = [4, "p", r"$RL_{conf-M}$", "solid"]
         
     # --- Method: geo_margin ---
-    geo_distance = logits / weight_norm[np.newaxis, :]
-    geo_values, geo_indices = torch.topk(torch.from_numpy(geo_distance).to(dtype=torch.float), 2, axis=1)
-    geo_margin_scores = (geo_values[:, 0] - geo_values[:, 1]).cpu().numpy()
-    geo_margin_pred = geo_indices[:, 0].cpu().numpy()
-    geo_margin_residuals = calculate_residual(geo_margin_pred, labels)
-    method_name = "geo_margin"
-    scores_dict[method_name] = geo_margin_scores
-    residuals_dict[method_name] = geo_margin_residuals
-    if method_name not in CF_METHOD_STR_LIST:
-        CF_METHOD_STR_LIST.append(method_name)
-        PLOT_SYMBOL_DICT[method_name] = [3, "p", r"$RL_{geo-M}$", "solid"]
+    if "geo_margin" in function_list:
+        geo_distance = logits / weight_norm[np.newaxis, :]
+        geo_values, geo_indices = torch.topk(torch.from_numpy(geo_distance).to(dtype=torch.float), 2, axis=1)
+        geo_margin_scores = (geo_values[:, 0] - geo_values[:, 1]).cpu().numpy()
+        geo_margin_pred = geo_indices[:, 0].cpu().numpy()
+        geo_margin_residuals = calculate_residual(geo_margin_pred, labels)
+        method_name = "geo_margin"
+        scores_dict[method_name] = geo_margin_scores
+        residuals_dict[method_name] = geo_margin_residuals
+        if method_name not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append(method_name)
+            PLOT_SYMBOL_DICT[method_name] = [3, "p", r"$RL_{geo-M}$", "solid"]
+    
     return scores_dict, residuals_dict
 
 def read_data(dir, load_classifier_weight=False, is_memmap=False):
@@ -304,7 +330,7 @@ def prepare_rc_curve_data(total_scores_dict, total_residuals_dict, save_path, me
     if method_name_list is None:
         method_name_list = CF_METHOD_STR_LIST
 
-    plot_n_points = 10
+    plot_n_points = 20
     min_num_samples = -10
 
     for method_name in method_name_list:
@@ -348,7 +374,7 @@ def plot_rc_curve_demo(total_scores_dict, total_residuals_dict, fig_name, method
         coverage_dict[method_name] = coverage
         risk_dict[method_name] = sc_risk
 
-    plot_n_points = 30
+    plot_n_points = 20
     min_num_samples = -10
     save_path = fig_name
     line_width = 4
@@ -519,199 +545,9 @@ def apply_weight_normalization(theta, norm_type='sigmoid'):
         return torch.softmax(theta, dim=0)
     else:
         raise ValueError(f"Unknown normalization type: {norm_type}")
-    
-
-def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu', weight_norm='sigmoid', reg_lambda=1e-4):
-    """
-    Algorithm 1: Ensemble Selective Classification - Smooth Approximation
-    
-    Args:
-        scores_matrix: (N, K) matrix of base selector scores
-        y_true: (N,) array of selection labels (+1/-1)
-        beta: Temperature parameter for tanh approximation
-        lr: Learning rate
-        num_epochs: Number of training epochs
-        device: 'cpu' or 'cuda'
-        weight_norm: Weight normalization method ('sigmoid', 'l1', 'l2', 'linf')
-        reg_lambda: L2 regularization coefficient for omega weights
-    
-    Returns:
-        weights: (K,) array of ensemble weights
-        gamma: (K,) array of thresholds
-    """
-    X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
-    y = torch.from_numpy(y_true).float().to(device)         # (N,)
-    N, K = X.shape
-    
-    # Initialize parameters
-    if weight_norm == 'sigmoid':
-        theta = torch.zeros(K, device=device, requires_grad=True)  # For sigmoid weights
-    else:
-        theta = torch.ones(K, device=device, requires_grad=True)  # For norm-based weights
-    # gamma = torch.full((K,), 0.5, device=device, requires_grad=True)  # Thresholds initialized to 0.5
-    
-    optimizer = optim.Adam([theta], lr=lr)
-    
-    for epoch in range(num_epochs):
-        optimizer.zero_grad()
-        
-        # Compute ensemble weights using specified normalization
-        omega = apply_weight_normalization(theta, weight_norm)  # (K,)
-        
-        # Compute ensemble output using tanh approximation
-        # S(x_i) = sum_k omega_k * tanh((g_k(x_i) - gamma_k) / beta)
-        # tanh_scores = torch.tanh((X - gamma) / beta)  # (N, K)
-        S = X @ omega  # (N,)
-        
-        # Compute hinge loss
-        hinge_loss = torch.clamp(1 - y * S, min=0.0).mean()
-        
-        # 关键：L2正则化项 - 将权重拉向均匀分布 1/K
-        l2_reg = torch.sum((omega - 1.0/K)**2)
-        
-        # 总损失 = hinge损失 + L2正则化
-        loss = hinge_loss + reg_lambda * l2_reg
-        
-        loss.backward()
-        
-        # Clip gradients for stability
-        params_with_grad = [p for p in [theta] if p.grad is not None]
-        if params_with_grad:
-            torch.nn.utils.clip_grad_norm_(params_with_grad, max_norm=1.0)
-        
-        optimizer.step()
-        
-        if (epoch + 1) % 10 == 0:
-            print(f"Epoch {epoch+1}/{num_epochs}, Loss: {loss.item():.4f}")
-    
-    # Final weights and thresholds
-    final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
-
-    
-    print(f"Learned weights: {final_weights}")
-
-    
-    return final_weights
 
 
-def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_epochs=100, device='cpu', weight_norm='sigmoid', reg_lambda=1e-4):
-    """
-    Algorithm 1: Ensemble Selective Classification - Smooth Approximation
-    
-    Args:
-        scores_matrix: (N, K) matrix of base selector scores
-        y_true: (N,) array of selection labels (+1/-1)
-        beta: Temperature parameter for tanh approximation
-        lr: Learning rate
-        num_epochs: Number of training epochs
-        device: 'cpu' or 'cuda'
-        weight_norm: Weight normalization method ('sigmoid', 'l1', 'l2', 'linf')
-        reg_lambda: L2 regularization coefficient for omega weights
-    
-    Returns:
-        weights: (K,) array of ensemble weights
-        gamma: (K,) array of thresholds
-    """
-    X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
-    y = torch.from_numpy(y_true).float().to(device)         # (N,)
-    N, K = X.shape
-    
-    # Initialize parameters
-    if weight_norm == 'sigmoid':
-        theta = torch.zeros(K, device=device, requires_grad=True)  # For sigmoid weights
-    else:
-        theta = torch.ones(K, device=device, requires_grad=True)  # For norm-based weights
-    gamma = torch.full((K,), 0.5, device=device, requires_grad=True)  # Thresholds initialized to 0.5
-    
-    optimizer = optim.Adam([theta, gamma], lr=lr)
-    
-    for epoch in range(num_epochs):
-        optimizer.zero_grad()
-        
-        # Compute ensemble weights using specified normalization
-        omega = apply_weight_normalization(theta, weight_norm)  # (K,)
-        
-        # Compute ensemble output using tanh approximation
-        # S(x_i) = sum_k omega_k * tanh((g_k(x_i) - gamma_k) / beta)
-        tanh_scores = torch.tanh((X - gamma) / beta)  # (N, K)
-        S = tanh_scores @ omega  # (N,)
-        
-        # Compute hinge loss
-        hinge_loss = torch.clamp(1 - y * S, min=0.0).mean()
-        
-        # 关键：L2正则化项 - 将权重拉向均匀分布 1/K
-        l2_reg = torch.sum((omega - 1.0/K)**2)
-        
-        # 总损失 = hinge损失 + L2正则化
-        loss = hinge_loss + reg_lambda * l2_reg
-        
-        loss.backward()
-        
-        # Clip gradients for stability
-        params_with_grad = [p for p in [theta, gamma] if p.grad is not None]
-        if params_with_grad:
-            torch.nn.utils.clip_grad_norm_(params_with_grad, max_norm=1.0)
-        
-        # Project gamma to [0, 1]
-        with torch.no_grad():
-            gamma.clamp_(0.0, 1.0)
-        
-        optimizer.step()
-        
-        if (epoch + 1) % 10 == 0:
-            print(f"Epoch {epoch+1}/{num_epochs}, Loss: {loss.item():.4f}")
-    
-    # Final weights and thresholds
-    final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
-    final_gamma = gamma.detach().cpu().numpy()
-    
-    print(f"Learned weights: {final_weights}")
-    print(f"Learned thresholds: {final_gamma}")
-    
-    return final_weights, final_gamma
-
-def train_ranking_surrogate(scores_matrix, y_true, lr=1e-3, num_epochs=1000, device='cpu', save_root=None, weight_norm='sigmoid', optimizer_type='adam', reg_lambda=1e-4):
-    """
-    Algorithm 3: Ensemble Selective Classification - Ranking Surrogate Loss
-    
-    Based on the mathematical framework provided in the paper.
-    This implements the direct optimization of the pairwise ranking objective.
-    
-    Args:
-        scores_matrix: (N, K) matrix of base selector scores (normalized to [0,1])
-        y_true: (N,) array of selection labels (+1/-1)
-        lr: Learning rate
-        num_epochs: Number of training epochs
-        device: 'cpu' or 'cuda'
-        save_root: Directory to save plots and results
-        weight_norm: Weight normalization method ('sigmoid', 'l1', 'l2', 'linf')
-        optimizer_type: Optimizer type ('adam', 'adamw', 'lbfgs', 'rmsprop', 'sgd', 'adamax', 'nadam')
-        reg_lambda: L2 regularization coefficient for omega weights
-    
-    Returns:
-        weights: (K,) array of ensemble weights ω ∈ Δ^K
-        gamma: (K,) array of thresholds γ ∈ [0,1]^K
-    """
-    X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
-    y = torch.from_numpy(y_true).float().to(device)         # (N,)
-    N, K = X.shape
-    
-    # Separate positive and negative samples
-    pos_indices = (y == 1).nonzero(as_tuple=True)[0]  # Correctly classified samples
-    neg_indices = (y == -1).nonzero(as_tuple=True)[0]  # Incorrectly classified samples
-    
-    print(f"Number of positive samples (correctly classified): {len(pos_indices)}")
-    print(f"Number of negative samples (incorrectly classified): {len(neg_indices)}")
-    
-    # Initialize parameters
-    if weight_norm == 'sigmoid':
-        theta = torch.zeros(K, device=device, requires_grad=True)  # For sigmoid weights
-    else:
-        theta = torch.ones(K, device=device, requires_grad=True)  # For norm-based weights
-    
-    
-    # Create optimizer
-    def create_optimizer(opt_type, params, learning_rate):
+def create_optimizer(opt_type, params, learning_rate):
         opt_type = opt_type.lower()
         if opt_type == 'lbfgs':
             return optim.LBFGS(params, lr=learning_rate, max_iter=20, line_search_fn='strong_wolfe')
@@ -727,130 +563,417 @@ def train_ranking_surrogate(scores_matrix, y_true, lr=1e-3, num_epochs=1000, dev
             return optim.NAdam(params, lr=learning_rate, eps=1e-8)
         else:  # default to Adam
             return optim.Adam(params, lr=learning_rate)
-    
+
+
+def make_balanced_loader(X, y, batch_size):
+    y_np = y.cpu().numpy()
+    class_sample_count = np.array([(y_np == -1).sum(), (y_np == 1).sum()])
+    weights = 1. / class_sample_count
+    sample_weights = np.array([weights[int((label+1)//2)] for label in y_np])
+    sample_weights = torch.from_numpy(sample_weights).float()
+    sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
+    dataset = TensorDataset(X, y)
+    return DataLoader(dataset, batch_size=batch_size, sampler=sampler)
+
+def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu',
+                             weight_norm='sigmoid', reg_lambda=1e-4, optimizer_type='adam',
+                             save_root=None, is_minibatch=False, batch_size=1024):
+    """
+    Algorithm 2: Ensemble Selective Classification - Linear Combination
+    """
+
+    X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
+    y = torch.from_numpy(y_true).float().to(device)         # (N,)
+    N, K = X.shape
+
+    dataset = TensorDataset(X, y)
+    if is_minibatch:
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    else:
+        loader = [(X, y)]  
+
+
+    if weight_norm == 'sigmoid':
+        theta = torch.zeros(K, device=device, requires_grad=True)
+    else:
+        theta = torch.ones(K, device=device, requires_grad=True)
+
     optimizer = create_optimizer(optimizer_type, [theta], lr)
     requires_closure = optimizer_type.lower() == 'lbfgs'
-    
-    # Training loop
+
     losses = []
-    
-    for epoch in range(num_epochs):
-        
-        if requires_closure:
-            # For L-BFGS: define closure
-            logged_loss = None
-            
-            def closure():
-                nonlocal logged_loss
+
+    if is_minibatch:
+        effective_updates_per_epoch = max(1, N // batch_size)
+        adjusted_epochs = max(1, num_epochs // effective_updates_per_epoch)
+    else:
+        adjusted_epochs = num_epochs
+
+    for epoch in range(adjusted_epochs):
+        epoch_loss = 0.0
+        num_batches = 0
+
+        for X_batch, y_batch in loader:
+            N_batch = len(y_batch)
+
+            if requires_closure:
+                logged_loss = None
+
+                def closure():
+                    nonlocal logged_loss
+                    optimizer.zero_grad()
+
+                    omega = apply_weight_normalization(theta, weight_norm)
+                    S = X_batch @ omega
+
+                    num_pos = (y_batch == 1).sum().item()
+                    num_neg = (y_batch == -1).sum().item()
+                    if num_pos > 0 and num_neg > 0:
+                        w_pos = N_batch / (2.0 * num_pos)
+                        w_neg = N_batch / (2.0 * num_neg)
+                        sample_weights = torch.where(y_batch == 1, w_pos, w_neg)
+                
+                        hinge_loss = (sample_weights * torch.clamp(1 - y_batch * S, min=0.0)).sum()
+                    else:
+                        hinge_loss = torch.tensor(0.0, device=device)
+
+                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
+                    total_loss = hinge_loss + reg_lambda * l2_reg
+
+                    logged_loss = total_loss.detach()
+                    total_loss.backward()
+                    return total_loss
+
+                optimizer.step(closure)
+                batch_loss = logged_loss / N_batch
+            else:
                 optimizer.zero_grad()
-                
-                # Compute ensemble weights
-                omega = apply_weight_normalization(theta, weight_norm)  # (K,)
-                
-                # Compute scoring function: S(x) = sum_k ω_k (g_k(x) - γ_k)
-                # X - gamma_clamped: (N, K), omega: (K,) -> S: (N,)
-                S = X @ omega  # (N,)
-                
-                # Compute pairwise ranking loss
-                # For each positive sample i and negative sample j:
-                # max(0, 1 - (S(x_i) - S(x_j)))
+
+                omega = apply_weight_normalization(theta, weight_norm)
+                S = X_batch @ omega
+
+                num_pos = (y_batch == 1).sum().item()
+                num_neg = (y_batch == -1).sum().item()
+                if num_pos > 0 and num_neg > 0:
+                    w_pos = N_batch / (2.0 * num_pos)
+                    w_neg = N_batch / (2.0 * num_neg)
+                    sample_weights = torch.where(y_batch == 1, w_pos, w_neg)
+                    hinge_loss = (sample_weights * torch.clamp(1 - y_batch * S, min=0.0)).sum()
+                else:
+                    hinge_loss = torch.tensor(0.0, device=device)
+
+                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
+                total_loss = hinge_loss + reg_lambda * l2_reg
+
+                total_loss.backward()
+                optimizer.step()
+                batch_loss = total_loss.detach() / N_batch
+
+            epoch_loss += batch_loss.item()
+            num_batches += 1
+
+
+        
+        
+        avg_loss = epoch_loss / max(1, num_batches)
+        losses.append(avg_loss)
+
+        if (epoch + 1) % 10 == 0:
+            print(f"[Linear] Epoch {epoch+1}/{adjusted_epochs}, Avg Loss: {avg_loss:.4f}")
+
+    # Final weights
+    final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
+    print(f"Learned weights (Linear): {final_weights}")
+
+    if save_root:
+        plt.figure(figsize=(10, 6))
+        plt.plot(range(1, len(losses) + 1), losses, 'r-', linewidth=2)
+        plt.xlabel('Epoch')
+        plt.ylabel('Avg Loss')
+        plt.title('Training Loss Curve - Linear Combination')
+        plt.grid(True, alpha=0.3)
+        plt.savefig(os.path.join(save_root, "linear_loss_curve.png"), dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"Loss curve saved to: {os.path.join(save_root, 'linear_loss_curve.png')}")
+
+    return final_weights
+
+
+def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_epochs=100,
+                               device='cpu', weight_norm='sigmoid', reg_lambda=1e-4,
+                               batch_size=1024, optimizer_type='adam', save_root=None,
+                               is_minibatch=False):
+    
+
+
+
+    X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
+    y = torch.from_numpy(y_true).float().to(device)         # (N,)
+    N, K = X.shape
+    save_path = os.path.join(save_root, "distribution_of_all_columns.png")
+    plt.figure(figsize=(10, 18))
+    for i in range(K):
+        print(X[: i])
+
+    
+    for i in range(K):
+        plt.subplot(K, 1, i+1)
+        plt.hist(X[:, i], bins=100)
+        plt.title(f"Distribution of column {i}")
+        plt.tight_layout()
+    plt.savefig(save_path)
+    plt.close()
+
+    dataset = TensorDataset(X, y)
+    if is_minibatch:
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    else:
+        loader = [(X, y)] 
+
+
+    if weight_norm == 'sigmoid':
+        theta = torch.zeros(K, device=device, requires_grad=True)
+    else:
+        theta = torch.ones(K, device=device, requires_grad=True)
+    
+    threshold = torch.full((K,), 0.5, device=device, requires_grad=True)
+
+    optimizer = create_optimizer(optimizer_type, [theta, threshold], lr)
+    requires_closure = optimizer_type.lower() == 'lbfgs'
+
+    losses = []
+    if is_minibatch:
+        effective_updates_per_epoch = max(1, N // batch_size)
+        adjusted_epochs = max(1, num_epochs // effective_updates_per_epoch)
+    else:
+        adjusted_epochs = num_epochs
+
+    for epoch in range(adjusted_epochs):
+        epoch_loss = 0.0
+        num_batches = 0
+
+        for X_batch, y_batch in loader:
+            N_batch = len(y_batch)
+
+            if requires_closure:
+                logged_loss = None
+
+                def closure():
+                    nonlocal logged_loss
+                    optimizer.zero_grad()
+                    gamma = torch.sigmoid(threshold)
+
+                    omega = apply_weight_normalization(theta, weight_norm)
+                    tanh_scores = torch.tanh((X_batch - gamma) / beta)
+                    S = tanh_scores @ omega
+
+        
+                    num_pos = (y_batch == 1).sum().item()
+                    num_neg = (y_batch == -1).sum().item()
+                    if num_pos > 0 and num_neg > 0:
+                        w_pos = N_batch / (2.0 * num_pos)
+                        w_neg = N_batch / (2.0 * num_neg)
+                        sample_weights = torch.where(y_batch == 1, w_pos, w_neg)
+           
+                        hinge_loss = (sample_weights * torch.clamp(1 - y_batch * S, min=0.0)).sum()
+                    else:
+                        hinge_loss = torch.tensor(0.0, device=device)
+
+                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
+                    total_loss = hinge_loss + reg_lambda * l2_reg
+                    logged_loss = total_loss.detach()
+                    total_loss.backward()
+                    return total_loss
+
+                optimizer.step(closure)
+                batch_loss = logged_loss / N_batch
+            else:
+                optimizer.zero_grad()
+
+                omega = apply_weight_normalization(theta, weight_norm)
+                gamma = torch.sigmoid(threshold)
+                tanh_scores = torch.tanh((X_batch - gamma) / beta)
+                S = tanh_scores @ omega
+
+                num_pos = (y_batch == 1).sum().item()
+                num_neg = (y_batch == -1).sum().item()
+                if num_pos > 0 and num_neg > 0:
+                    w_pos = N_batch / (2.0 * num_pos)
+                    w_neg = N_batch / (2.0 * num_neg)
+                    sample_weights = torch.where(y_batch == 1, w_pos, w_neg)
+                    hinge_loss = (sample_weights * torch.clamp(1 - y_batch * S, min=0.0)).sum()
+                else:
+                    hinge_loss = torch.tensor(0.0, device=device)
+
+                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
+                total_loss = hinge_loss + reg_lambda * l2_reg
+
+                total_loss.backward()
+                optimizer.step()
+                batch_loss = total_loss.detach() / N_batch
+
+   
+            epoch_loss += batch_loss.item() 
+            num_batches += 1
+
+        avg_loss = epoch_loss / max(1, num_batches)
+        losses.append(avg_loss)
+
+        # Project gamma to [0, 1]
+
+
+
+        if (epoch + 1) % 10 == 0:
+            print(f"[Smooth] Epoch {epoch+1}/{adjusted_epochs}, Avg Loss: {avg_loss:.4f}")
+
+    # Final params
+    final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
+    final_gamma = torch.sigmoid(threshold).detach().cpu().numpy()
+
+
+    if save_root:
+        plt.figure(figsize=(10, 6))
+        plt.plot(range(1, len(losses) + 1), losses, 'g-', linewidth=2)
+        plt.xlabel('Epoch')
+        plt.ylabel('Avg Loss')
+        plt.title('Training Loss Curve - Smooth Approximation')
+        plt.grid(True, alpha=0.3)
+        plt.savefig(os.path.join(save_root, "smooth_loss_curve.png"), dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"Loss curve saved to: {os.path.join(save_root, 'smooth_loss_curve.png')}")
+
+    return final_weights, final_gamma
+
+
+
+def train_ranking_surrogate(scores_matrix, y_true, lr=1e-3, num_epochs=1000, device='cpu',
+                            save_root=None, weight_norm='sigmoid', optimizer_type='adam',
+                            reg_lambda=1e-4, is_minibatch=False, batch_size=1024):
+    """
+    Algorithm 3: Ensemble Selective Classification - Ranking Surrogate Loss
+    """
+
+    X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
+    y = torch.from_numpy(y_true).float().to(device)         # (N,)
+    N, K = X.shape
+
+    loader = make_balanced_loader(X, y, batch_size) if is_minibatch else [(X, y)]
+
+    if weight_norm == 'sigmoid':
+        theta = torch.zeros(K, device=device, requires_grad=True)
+    else:
+        theta = torch.ones(K, device=device, requires_grad=True)
+
+    optimizer = create_optimizer(optimizer_type, [theta], lr)
+    requires_closure = optimizer_type.lower() == 'lbfgs'
+
+    losses = []
+    if is_minibatch:
+        effective_updates_per_epoch = max(1, N // batch_size)
+        adjusted_epochs = max(1, num_epochs // effective_updates_per_epoch)
+    else:
+        adjusted_epochs = num_epochs
+
+    for epoch in range(adjusted_epochs):
+        epoch_loss = 0.0
+        num_batches = 0
+
+        for X_batch, y_batch in loader:
+            N_batch = len(y_batch)
+            pos_indices = (y_batch == 1).nonzero(as_tuple=True)[0]
+            neg_indices = (y_batch == -1).nonzero(as_tuple=True)[0]
+
+            sample_weights = 1
+            if not is_minibatch:
+                num_pos = (y_batch == 1).sum().item()
+                num_neg = (y_batch == -1).sum().item()
+                if num_pos > 0 and num_neg > 0:
+                            w_pos = N_batch / (2.0 * num_pos)
+                            w_neg = N_batch / (2.0 * num_neg)
+                            sample_weights = w_pos * w_neg 
+      
+            if requires_closure:
+                logged_loss = None
+
+                def closure():
+                    nonlocal logged_loss
+                    optimizer.zero_grad()
+
+                    omega = apply_weight_normalization(theta, weight_norm)
+                    S = X_batch @ omega
+
+                    if len(pos_indices) > 0 and len(neg_indices) > 0:
+                        S_pos = S[pos_indices]
+                        S_neg = S[neg_indices]
+                        pairwise_diff = S_pos.unsqueeze(1) - S_neg.unsqueeze(0)
+                        hinge_losses = torch.clamp(1 - pairwise_diff, min=0.0)
+                        ranking_loss = sample_weights * hinge_losses.mean()
+                    else:
+                        ranking_loss = torch.tensor(0.0, device=device)
+
+                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
+                    total_loss = ranking_loss + reg_lambda * l2_reg
+                    logged_loss = total_loss.detach()
+
+                    total_loss.backward()
+                    return total_loss
+
+                optimizer.step(closure)
+                batch_loss = logged_loss
+            else:
+                optimizer.zero_grad()
+                omega = apply_weight_normalization(theta, weight_norm)
+                S = X_batch @ omega
+
                 if len(pos_indices) > 0 and len(neg_indices) > 0:
-                    S_pos = S[pos_indices]  # (|D_+|,)
-                    S_neg = S[neg_indices]  # (|D_-|,)
-                    
-                    # Compute all pairwise differences: S_pos[i] - S_neg[j]
-                    # S_pos.unsqueeze(1): (|D_+|, 1), S_neg.unsqueeze(0): (1, |D_-|)
-                    pairwise_diff = S_pos.unsqueeze(1) - S_neg.unsqueeze(0)  # (|D_+|, |D_-|)
-                    
-                    # Hinge loss: max(0, 1 - (S_pos[i] - S_neg[j]))
-                    hinge_losses = torch.clamp(1 - pairwise_diff, min=0.0)  # (|D_+|, |D_-|)
-                    
-                    # Average over all pairs
-                    ranking_loss = hinge_losses.mean()
+                    S_pos = S[pos_indices]
+                    S_neg = S[neg_indices]
+                    pairwise_diff = S_pos.unsqueeze(1) - S_neg.unsqueeze(0)
+                    hinge_losses = torch.clamp(1 - pairwise_diff, min=0.0)
+                    ranking_loss = sample_weights * hinge_losses.mean()
                 else:
                     ranking_loss = torch.tensor(0.0, device=device)
-                
 
-                l2_reg = torch.sum((omega - 1.0/K)**2)
-
+                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
                 total_loss = ranking_loss + reg_lambda * l2_reg
-                
-                logged_loss = total_loss.detach()
-                total_loss.backward()
-                return total_loss
-            
-            optimizer.step(closure)
-            loss = logged_loss
-        else:
-            optimizer.zero_grad()
-            
-            # Compute ensemble weights
-            omega = apply_weight_normalization(theta, weight_norm)  # (K,)
-            
-            # Compute scoring function: S(x) = sum_k ω_k (g_k(x) - γ_k)
-            S = X @ omega  # (N,)
-            
-            # Compute pairwise ranking loss
-            if len(pos_indices) > 0 and len(neg_indices) > 0:
-                S_pos = S[pos_indices]  # (|D_+|,)
-                S_neg = S[neg_indices]  # (|D_-|,)
-                
-                # Compute all pairwise differences
-                pairwise_diff = S_pos.unsqueeze(1) - S_neg.unsqueeze(0)  # (|D_+|, |D_-|)
-                
-                # Hinge loss
-                hinge_losses = torch.clamp(1 - pairwise_diff, min=0.0)  # (|D_+|, |D_-|)
-                
-                # Average over all pairs
-                ranking_loss = hinge_losses.mean()
-            else:
-                ranking_loss = torch.tensor(0.0, device=device)
 
-            l2_reg = torch.sum((omega - 1.0/K)**2)
-            
-            total_loss = ranking_loss + reg_lambda * l2_reg
-            
-            total_loss.backward()
-            
-            # Clip gradients for stability
-            params_with_grad = [p for p in [theta] if p.grad is not None]
-            if params_with_grad:
-                torch.nn.utils.clip_grad_norm_(params_with_grad, max_norm=1.0)
-            
-            optimizer.step()
-            loss = total_loss
-        
-        losses.append(loss.item())
-        
-        if (epoch + 1) % 100 == 0:
-            print(f"Epoch {epoch+1}/{num_epochs}, Ranking Loss: {loss.item():.6f}")
-    
-    # Extract final parameters
+                total_loss.backward()
+                torch.nn.utils.clip_grad_norm_([theta], max_norm=1.0)
+                optimizer.step()
+                batch_loss = total_loss.detach()
+
+            epoch_loss += batch_loss.item() / sample_weights
+            num_batches += 1
+
+        avg_loss = epoch_loss / max(1, num_batches)
+        losses.append(avg_loss)
+
+        if (epoch + 1) % 10 == 0:
+            print(f"Epoch {epoch+1}/{adjusted_epochs}, Avg Ranking Loss: {avg_loss:.6f}")
+
     final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
-    
     print(f"Learned weights: {final_weights}")
-    
-    # Plot loss curve
+
     if save_root:
         plt.figure(figsize=(10, 6))
         plt.plot(range(1, len(losses) + 1), losses, 'b-', linewidth=2)
         plt.xlabel('Epoch')
-        plt.ylabel('Ranking Loss')
+        plt.ylabel('Avg Ranking Loss')
         plt.title('Training Loss Curve - Ranking Surrogate Method')
         plt.grid(True, alpha=0.3)
         plt.savefig(os.path.join(save_root, "ranking_loss_curve.png"), dpi=300, bbox_inches='tight')
         plt.close()
-        print(f"Loss curve saved to: {os.path.join(save_root, 'pairwise_ranking_loss_curve.png')}")
-    
+        print(f"Loss curve saved to: {os.path.join(save_root, 'ranking_loss_curve.png')}")
+
     return final_weights
 
-def train_hybrid_smooth_ranking(scores_matrix, y_true, beta=10.0, lr=1e-3, num_epochs=1000, device='cpu', save_root=None, weight_norm='sigmoid', optimizer_type='adam', alpha=0.5, reg_lambda=1e-4):
+def train_hybrid_smooth_ranking(scores_matrix, y_true, beta=10.0, lr=1e-3, num_epochs=1000,
+                                device='cpu', save_root=None, weight_norm='sigmoid',
+                                optimizer_type='adam', alpha=0.5, reg_lambda=1e-4,
+                                is_minibatch=False, batch_size=1024):
     """
     Algorithm 4: Ensemble Selective Classification - Hybrid (Smooth Tanh + Ranking)
-    
-    Combines smooth tanh transformation with ranking loss (no hinge loss on smooth part).
-    Uses ONLY ranking loss as specified.
-    
+
     Args:
         scores_matrix: (N, K) matrix of base selector scores (normalized to [0,1])
         y_true: (N,) array of selection labels (+1/-1)
@@ -863,7 +986,9 @@ def train_hybrid_smooth_ranking(scores_matrix, y_true, beta=10.0, lr=1e-3, num_e
         optimizer_type: Optimizer type
         alpha: Balance parameter (not used, kept for compatibility)
         reg_lambda: L2 regularization coefficient for omega weights
-    
+        is_minibatch: Whether to use minibatch training
+        batch_size: Size of minibatches if is_minibatch=True
+
     Returns:
         weights: (K,) array of ensemble weights
         gamma: (K,) array of thresholds
@@ -871,166 +996,149 @@ def train_hybrid_smooth_ranking(scores_matrix, y_true, beta=10.0, lr=1e-3, num_e
     X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
     y = torch.from_numpy(y_true).float().to(device)         # (N,)
     N, K = X.shape
-    
-    # Separate positive and negative samples for ranking loss
-    pos_indices = (y == 1).nonzero(as_tuple=True)[0]  # Correctly classified samples
-    neg_indices = (y == -1).nonzero(as_tuple=True)[0]  # Incorrectly classified samples
-    
-    print(f"Number of positive samples (correctly classified): {len(pos_indices)}")
-    print(f"Number of negative samples (incorrectly classified): {len(neg_indices)}")
-    
-    # Initialize parameters
+
+    loader = make_balanced_loader(X, y, batch_size) if is_minibatch else [(X, y)]
+
     if weight_norm == 'sigmoid':
-        theta = torch.zeros(K, device=device, requires_grad=True)  # For sigmoid weights
+        theta = torch.zeros(K, device=device, requires_grad=True)
     else:
-        theta = torch.ones(K, device=device, requires_grad=True)  # For norm-based weights
-    threshold = torch.full((K,), 0.5, device=device, requires_grad=True)  # Thresholds initialized to 0.5
-    
-    # Create optimizer
-    def create_optimizer(opt_type, params, learning_rate):
-        opt_type = opt_type.lower()
-        if opt_type == 'lbfgs':
-            return optim.LBFGS(params, lr=learning_rate, max_iter=20, line_search_fn='strong_wolfe')
-        elif opt_type == 'adamw':
-            return optim.AdamW(params, lr=learning_rate, weight_decay=1e-4)
-        elif opt_type == 'rmsprop':
-            return optim.RMSprop(params, lr=learning_rate, alpha=0.99, eps=1e-8)
-        elif opt_type == 'sgd':
-            return optim.SGD(params, lr=learning_rate, momentum=0.9, nesterov=True)
-        elif opt_type == 'adamax':
-            return optim.Adamax(params, lr=learning_rate, eps=1e-8)
-        elif opt_type == 'nadam':
-            return optim.NAdam(params, lr=learning_rate, eps=1e-8)
-        else:  # default to Adam
-            return optim.Adam(params, lr=learning_rate)
-    
+        theta = torch.ones(K, device=device, requires_grad=True)
+    threshold = torch.full((K,), 0.5, device=device, requires_grad=True)
+
     optimizer = create_optimizer(optimizer_type, [theta, threshold], lr)
     requires_closure = optimizer_type.lower() == 'lbfgs'
-    
-    # Training loop
+
     losses = []
-    
-    for epoch in range(num_epochs):
-        
-        if requires_closure:
-            # For L-BFGS: define closure
-            logged_loss = None
-            
-            def closure():
-                nonlocal logged_loss
+    if is_minibatch:
+        effective_updates_per_epoch = max(1, N // batch_size)
+        adjusted_epochs = max(1, num_epochs // effective_updates_per_epoch)
+    else:
+        adjusted_epochs = num_epochs
+
+    for epoch in range(adjusted_epochs):
+        epoch_loss = 0.0
+        num_batches = 0
+
+        for X_batch, y_batch in loader:
+            N_batch = len(y_batch)
+            pos_indices = (y_batch == 1).nonzero(as_tuple=True)[0]
+            neg_indices = (y_batch == -1).nonzero(as_tuple=True)[0]
+
+            sample_weights = 1
+            if not is_minibatch:
+                num_pos = (y_batch == 1).sum().item()
+                num_neg = (y_batch == -1).sum().item()
+                if num_pos > 0 and num_neg > 0:
+                            w_pos = N_batch / (2.0 * num_pos)
+                            w_neg = N_batch / (2.0 * num_neg)
+                            sample_weights = w_pos * w_neg 
+
+
+            if requires_closure:
+                logged_loss = None
+
+                def closure():
+                    nonlocal logged_loss
+                    optimizer.zero_grad()
+
+                    omega = apply_weight_normalization(theta, weight_norm)
+                    gamma = torch.sigmoid(threshold)
+
+                    tanh_scores = torch.tanh((X_batch - gamma) / beta)
+                    S = tanh_scores @ omega
+
+                    if len(pos_indices) > 0 and len(neg_indices) > 0:
+                        S_pos, S_neg = S[pos_indices], S[neg_indices]
+                        pairwise_diff = S_pos.unsqueeze(1) - S_neg.unsqueeze(0)
+                        ranking_hinge = torch.clamp(1 - pairwise_diff, min=0.0)
+                        ranking_loss = sample_weights * ranking_hinge.mean()
+                    else:
+                        ranking_loss = torch.tensor(0.0, device=device)
+
+                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
+                    total_loss = ranking_loss + reg_lambda * l2_reg
+
+                    logged_loss = total_loss.detach()
+                    total_loss.backward()
+                    return total_loss
+
+                optimizer.step(closure)
+                batch_loss = logged_loss
+            else:
                 optimizer.zero_grad()
-                
-                # Compute ensemble weights
-                omega = apply_weight_normalization(theta, weight_norm)  # (K,)
+                omega = apply_weight_normalization(theta, weight_norm)
                 gamma = torch.sigmoid(threshold)
 
-                # Compute ensemble output using tanh approximation (smooth transformation)
-                tanh_scores = torch.tanh((X - gamma) / beta)  # (N, K)
-                S = tanh_scores @ omega  # (N,)
-                
-                # ONLY ranking loss (no hinge loss, no other losses)
+                tanh_scores = torch.tanh((X_batch - gamma) / beta)
+                S = tanh_scores @ omega
+
                 if len(pos_indices) > 0 and len(neg_indices) > 0:
-                    S_pos = S[pos_indices]  # (|D_+|,)
-                    S_neg = S[neg_indices]  # (|D_-|,)
-                    
-                    # Compute all pairwise differences: S_pos[i] - S_neg[j]
-                    pairwise_diff = S_pos.unsqueeze(1) - S_neg.unsqueeze(0)  # (|D_+|, |D_-|)
-                    
-                    # Hinge loss for ranking: max(0, 1 - (S_pos[i] - S_neg[j]))
-                    ranking_hinge = torch.clamp(1 - pairwise_diff, min=0.0)  # (|D_+|, |D_-|)
-                    ranking_loss = ranking_hinge.mean()
+                    S_pos, S_neg = S[pos_indices], S[neg_indices]
+                    pairwise_diff = S_pos.unsqueeze(1) - S_neg.unsqueeze(0)
+                    ranking_hinge = torch.clamp(1 - pairwise_diff, min=0.0)
+                    ranking_loss = sample_weights * ranking_hinge.mean()
                 else:
                     ranking_loss = torch.tensor(0.0, device=device)
-                
 
-                l2_reg = torch.sum((omega - 1.0/K)**2)
+                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
                 total_loss = ranking_loss + reg_lambda * l2_reg
-                
-                logged_loss = total_loss.detach()
-                total_loss.backward()
-                return total_loss
-            
-            optimizer.step(closure)
-            loss = logged_loss
-        else:
-            optimizer.zero_grad()
-            
-            # Compute ensemble weights
-            omega = apply_weight_normalization(theta, weight_norm)  # (K,)
-            gamma = torch.sigmoid(threshold)
-            
-            # Compute ensemble output using tanh approximation (smooth transformation)
-            tanh_scores = torch.tanh((X - gamma) / beta)  # (N, K)            
-            S = tanh_scores @ omega  # (N,)
-            
-            # ONLY ranking loss (no hinge loss, no other losses)
-            if len(pos_indices) > 0 and len(neg_indices) > 0:
-                S_pos = S[pos_indices]  # (|D_+|,)
-                S_neg = S[neg_indices]  # (|D_-|,)
-                
-                # Compute all pairwise differences
-                pairwise_diff = S_pos.unsqueeze(1) - S_neg.unsqueeze(0)  # (|D_+|, |D_-|)
-                
-                # Hinge loss for ranking
-                ranking_hinge = torch.clamp(1 - pairwise_diff, min=0.0)  # (|D_+|, |D_-|)
-                ranking_loss = ranking_hinge.mean()
-            else:
-                ranking_loss = torch.tensor(0.0, device=device)
-            
 
-            l2_reg = torch.sum((omega - 1.0/K)**2)
-            
-            loss = ranking_loss + reg_lambda * l2_reg
-            
-            loss.backward()
-            
-            # Clip gradients for stability
-            params_with_grad = [p for p in [theta, threshold] if p.grad is not None]
-            if params_with_grad:
-                torch.nn.utils.clip_grad_norm_(params_with_grad, max_norm=1.0)
-            
-            # Project threshold to [0, 1]
-            with torch.no_grad():
-                threshold.clamp_(0.0, 1.0)
-            
-            optimizer.step()
-        
-        losses.append(loss.item())
-        
-        if (epoch + 1) % 100 == 0:
-            print(f"Epoch {epoch+1}/{num_epochs}, Ranking Loss: {loss.item():.6f}")
-    
-    # Extract final parameters
+                total_loss.backward()
+                torch.nn.utils.clip_grad_norm_([theta, threshold], max_norm=1.0)
+
+                with torch.no_grad():
+                    threshold.clamp_(0.0, 1.0)
+
+                optimizer.step()
+                batch_loss = total_loss.detach()
+
+            epoch_loss += batch_loss.item() / sample_weights
+            num_batches += 1
+
+        avg_loss = epoch_loss / max(1, num_batches)
+        losses.append(avg_loss)
+
+        if (epoch + 1) % 10 == 0:
+            print(f"Epoch {epoch+1}/{adjusted_epochs}, Avg Ranking Loss: {avg_loss:.6f}")
+
     final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
     final_gamma = torch.sigmoid(threshold).detach().cpu().numpy()
-    
+
     print(f"Learned weights: {final_weights}")
     print(f"Learned thresholds: {final_gamma}")
-    
-    # Plot loss curves
+
     if save_root:
         plt.figure(figsize=(10, 6))
         plt.plot(range(1, len(losses) + 1), losses, 'r-', linewidth=2)
         plt.xlabel('Epoch')
-        plt.ylabel('Ranking Loss')
+        plt.ylabel('Avg Ranking Loss')
         plt.title('Hybrid Smooth-Ranking Training (Tanh + Ranking Loss Only)')
         plt.grid(True, alpha=0.3)
-        plt.savefig(os.path.join(save_root, "hybrid_smooth_ranking_loss_curve.png"), dpi=300, bbox_inches='tight')
+        plt.savefig(os.path.join(save_root, "hybrid_smooth_ranking_loss_curve.png"),
+                    dpi=300, bbox_inches='tight')
         plt.close()
         print(f"Hybrid loss curve saved to: {os.path.join(save_root, 'hybrid_smooth_ranking_loss_curve.png')}")
-    
+
     return final_weights, final_gamma
 
 def main(args):
     # set the random seed
-    torch.manual_seed(42)
-    np.random.seed(42)  
+    sd = 42
+    torch.manual_seed(sd)
+    np.random.seed(sd)  
+
+    if args.function_list == None:
+        method_path = "method-all_methods"
+    else:
+        method_path = f"method-{len(args.function_list)}"
+    
     
     save_root = os.path.join(f"{args.save_root}", f"{args.method}", f'{args.dataset_name}', f"Cal-{args.cali_size}", 
                              f"reg_lambda_smooth-{args.reg_lambda_smooth}", f"ranking-{args.reg_lambda_ranking}", f"hybrid_{args.reg_lambda_hybrid}", f"linear_{args.reg_lambda_linear}",
                              f"beta_smooth-{args.beta_smooth}_beta_hybrid-{args.beta_hybrid}", 
-                             f"method-all_methods", f"normalization-{args.normalization}",
+                             f"{method_path}", f"normalization-{args.normalization}",
                              f"weight_norm-{args.weight_norm}", f"optimizer-{args.optimizer}")
+    
 
     
     # Create output directory
@@ -1049,22 +1157,29 @@ def main(args):
     # Get calibration set indices
     in_set_length = in_features.shape[0]
     all_indices = np.arange(in_set_length)
+    print(args.device)
 
    
     shuffled_indices = np.random.permutation(all_indices)
 
     eval_size = int(in_set_length * args.eval_size)
     eval_indices = shuffled_indices[:eval_size]
-
+    print("0", args.cali_size)
     val_size = int(in_set_length * 0.1)
     val_indices = shuffled_indices[eval_size:eval_size + val_size]
+    if args.cali_size <= 1:
+        cali_size_abs = int(in_set_length * args.cali_size)
+    else:
+        cali_size_abs = int(args.cali_size)
 
-    cali_size_abs = int(in_set_length * args.cali_size)
+    
     cali_indices = shuffled_indices[eval_size + val_size : eval_size + val_size + cali_size_abs]
 
     print(f"Eval size: {len(eval_indices)}")
     print(f"Validation size: {len(val_indices)}")
     print(f"Calibration size: {len(cali_indices)}")
+
+    print("FUNC LIST", args.function_list)
 
 
     mode = args.mode
@@ -1093,13 +1208,14 @@ def main(args):
     
     
     # Calculate Scores and Residuals
+    function_list = args.function_list
     cali_scores_dict, _ = calculate_score_residual(
         cali_logits, cali_labels, cali_features, last_layer_weights, last_layer_bias,
-        clean_set_features=cali_features, clean_set_logits=cali_logits, vim_dim=vim_dim
+        clean_set_features=cali_features, clean_set_logits=cali_logits, vim_dim=vim_dim, function_list=function_list
     )
     eval_scores_dict, eval_residuals_dict = calculate_score_residual(
         to_use_logits, to_use_labels, to_use_features, last_layer_weights, last_layer_bias,
-        clean_set_features=cali_features, clean_set_logits=cali_logits, vim_dim=vim_dim
+        clean_set_features=cali_features, clean_set_logits=cali_logits, vim_dim=vim_dim, function_list=function_list
     )
     
     # Build the Ensemble Aggregator
@@ -1156,8 +1272,17 @@ def main(args):
     print("\n" + "="*80)
     print("RUNNING ALL THREE ENSEMBLE METHODS FOR COMPARISON")
     print("="*80)
+
+    if args.batch_size != None:
+        is_minibatch = True
+    else:
+        is_minibatch = False
     
     # Method 1: Smooth Approximation (Algorithm 1)
+
+
+
+
     if args.method in ["all", "smooth"]:
         print("\nTraining ensemble using smooth approximation (Algorithm 1)...")
         weights_smooth, gamma_smooth = train_smooth_approximation(
@@ -1168,7 +1293,11 @@ def main(args):
             num_epochs=args.ensemble_epochs, 
             device=args.device,
             weight_norm=args.weight_norm,
-            reg_lambda=args.reg_lambda_smooth
+            optimizer_type=args.optimizer,
+            reg_lambda=args.reg_lambda_smooth,
+            is_minibatch=is_minibatch,
+            save_root=save_root,
+            batch_size=args.batch_size
         )
         
         # Save weights and thresholds
@@ -1197,7 +1326,9 @@ def main(args):
             save_root=save_root,
             weight_norm=args.weight_norm,
             optimizer_type=args.optimizer,
-            reg_lambda=args.reg_lambda_ranking
+            reg_lambda=args.reg_lambda_ranking,
+            is_minibatch=is_minibatch,
+            batch_size=args.batch_size
         )
         
         # Save weights and thresholds
@@ -1222,8 +1353,12 @@ def main(args):
             lr=args.ensemble_lr, 
             num_epochs=args.ensemble_epochs, 
             device=args.device,
+            save_root=save_root,
             weight_norm=args.weight_norm,
-            reg_lambda=args.reg_lambda_linear
+            reg_lambda=args.reg_lambda_linear,
+            optimizer_type=args.optimizer,
+            is_minibatch=is_minibatch,
+            batch_size=args.batch_size
         )
         
         # Save weights and thresholds
@@ -1255,8 +1390,11 @@ def main(args):
             weight_norm=args.weight_norm,
             optimizer_type=args.optimizer,
             alpha=0.5,  # Not used but kept for compatibility
-            reg_lambda=args.reg_lambda_hybrid
+            reg_lambda=args.reg_lambda_hybrid,
+            is_minibatch=is_minibatch,
+            batch_size=args.batch_size
         )
+
         
         # Save weights and thresholds
         np.savetxt(f"{save_root}/weights_hybrid.csv", weights_hybrid, delimiter=",")
@@ -1276,6 +1414,8 @@ def main(args):
         # Generate RC curve with all available methods for comprehensive comparison
         # Always include all base methods and any trained ensemble methods
     method_name_list = CF_METHOD_STR_LIST.copy()
+    # with open("plot_symbol_dict.pkl", "wb") as f:
+    #     pickle.dump(PLOT_SYMBOL_DICT, f)
     
     # Add any ensemble methods that were trained but might not be in CF_METHOD_STR_LIST
     if args.method == "all":
@@ -1350,11 +1490,11 @@ if __name__ == "__main__":
         help="Temperature parameter for tanh approximation in hybrid method"
     )
     parser.add_argument(
-        "--ensemble_lr", type=float, default=1e-3, 
+        "--ensemble_lr", type=float, default=1, 
         help="Learning rate for ensemble aggregator training."
     )
     parser.add_argument(
-        "--ensemble_epochs", type=int, default=10000, 
+        "--ensemble_epochs", type=int, default=100, 
         help="Number of epochs for ensemble aggregator training."
     )
     parser.add_argument(
@@ -1362,15 +1502,15 @@ if __name__ == "__main__":
         help="Device for training (cpu or cuda)."
     )
     parser.add_argument(
-        "--normalization", type=str, default="guanchen", choices=["minmax", "sigmoid", "guanchen"],
+        "--normalization", type=str, default="minmax", choices=["minmax", "sigmoid", "guanchen"],
         help="Normalization method"
     )
     parser.add_argument(
-        "--weight_norm", type=str, default="softmax", choices=["sigmoid", "l1", "l2", "linf", "square", "abs", "softmax"],
+        "--weight_norm", type=str, default="abs", choices=["sigmoid", "l1", "l2", "linf", "square", "abs", "softmax"],
         help="Weight normalization method: sigmoid (0-1), l1 (L1 norm=1), l2 (L2 norm=1), linf (L∞ norm=1), softmax (softmax)"
     )
     parser.add_argument(
-        "--optimizer", type=str, default="adam", 
+        "--optimizer", type=str, default="lbfgs", 
         choices=["adam", "adamw", "lbfgs", "rmsprop", "sgd", "adamax", "nadam"],
         help="Optimizer type for ranking method. Recommendations: adamw (robust), lbfgs (fast convergence), rmsprop (stable)"
     )
@@ -1398,8 +1538,12 @@ if __name__ == "__main__":
         "--method", type =str, default="all"
     )
     parser.add_argument(
-        "--save_root", type =str, default="DATASET_RESULT"
+        "--save_root", type =str, default="/scratch.global/chen8596/DATASET_RESULT"
     )
+    parser.add_argument("--function_list", nargs="+", default=None,
+                    help="list of functions, e.g. --function_list max_logit max_sr doctor")
+    parser.add_argument("--batch_size", type=int, default=None,
+                    help="l")
 
 
     args = parser.parse_args()
