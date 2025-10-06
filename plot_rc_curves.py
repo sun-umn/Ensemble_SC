@@ -61,7 +61,7 @@ def get_sirc_params(unc_mean, unc_std):
 def sirc(s1, s2, a, b, s1_max=1):
     s1_tensor = torch.from_numpy(s1)
     s2_tensor = torch.from_numpy(s2)
-    soft = (s1_max - s1_tensor).log()
+    soft = torch.log(torch.clamp(s1_max - s1_tensor, min=1e-7))
     additional = torch.logaddexp(
         torch.zeros(len(s2_tensor)),
         -b * (s2_tensor - a) 
@@ -710,19 +710,6 @@ def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_ep
     X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
     y = torch.from_numpy(y_true).float().to(device)         # (N,)
     N, K = X.shape
-    save_path = os.path.join(save_root, "distribution_of_all_columns.png")
-    plt.figure(figsize=(10, 18))
-    for i in range(K):
-        print(X[: i])
-
-    
-    for i in range(K):
-        plt.subplot(K, 1, i+1)
-        plt.hist(X[:, i], bins=100)
-        plt.title(f"Distribution of column {i}")
-        plt.tight_layout()
-    plt.savefig(save_path)
-    plt.close()
 
     dataset = TensorDataset(X, y)
     if is_minibatch:
@@ -1150,6 +1137,10 @@ def main(args):
     # sys.stdout = open(os.path.join(save_root, "log.txt"), 'w')
     
     # Load collected data
+
+
+awd
+
     load_data_root = args.data_dir
     in_logits, in_labels, in_features, last_layer_weights, last_layer_bias = read_data(load_data_root, True, is_memmap=is_memmap)
     print(args.dataset_name)
@@ -1191,6 +1182,7 @@ def main(args):
 
     vim_dim = min(in_logits.shape[1], in_features.shape[1]-1)
     print(vim_dim)
+    print("NORALIZATION METHOD:", args.normalization)
     
     # Compute model predictions and ground truth (+1 / -1)
     base_model_preds = np.argmax(in_logits, axis=1)
@@ -1272,6 +1264,8 @@ def main(args):
     print("\n" + "="*80)
     print("RUNNING ALL THREE ENSEMBLE METHODS FOR COMPARISON")
     print("="*80)
+
+
 
     if args.batch_size != None:
         is_minibatch = True
