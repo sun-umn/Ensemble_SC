@@ -61,7 +61,7 @@ def get_sirc_params(unc_mean, unc_std):
 def sirc(s1, s2, a, b, s1_max=1):
     s1_tensor = torch.from_numpy(s1)
     s2_tensor = torch.from_numpy(s2)
-    soft = (s1_max - s1_tensor).log()
+    soft = torch.log(torch.clamp(s1_max - s1_tensor, min=1e-7))
     additional = torch.logaddexp(
         torch.zeros(len(s2_tensor)),
         -b * (s2_tensor - a) 
@@ -275,6 +275,8 @@ def calculate_score_residual(
         if method_name not in CF_METHOD_STR_LIST:
             CF_METHOD_STR_LIST.append(method_name)
             PLOT_SYMBOL_DICT[method_name] = [3, "p", r"$RL_{geo-M}$", "solid"]
+
+
     
     return scores_dict, residuals_dict
 
@@ -598,7 +600,8 @@ def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, dev
     else:
         theta = torch.ones(K, device=device, requires_grad=True)
 
-    optimizer = create_optimizer(optimizer_type, [theta], lr)
+    tau = torch.tensor(0.0, device=device, requires_grad=True)
+    optimizer = create_optimizer(optimizer_type, [theta, tau], lr)
     requires_closure = optimizer_type.lower() == 'lbfgs'
 
     losses = []
@@ -633,7 +636,7 @@ def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, dev
                         w_neg = N_batch / (2.0 * num_neg)
                         sample_weights = torch.where(y_batch == 1, w_pos, w_neg)
                 
-                        hinge_loss = (sample_weights * torch.clamp(1 - y_batch * S, min=0.0)).sum()
+                        hinge_loss = (sample_weights * torch.clamp(1 - y_batch * (S - tau), min=0.0)).sum()
                     else:
                         hinge_loss = torch.tensor(0.0, device=device)
 
@@ -683,6 +686,7 @@ def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, dev
 
     # Final weights
     final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
+    final_tau = tau.detach().cpu().numpy()
     print(f"Learned weights (Linear): {final_weights}")
 
     if save_root:
@@ -696,7 +700,7 @@ def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, dev
         plt.close()
         print(f"Loss curve saved to: {os.path.join(save_root, 'linear_loss_curve.png')}")
 
-    return final_weights
+    return final_weights, final_tau
 
 
 def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_epochs=100,
@@ -710,19 +714,6 @@ def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_ep
     X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
     y = torch.from_numpy(y_true).float().to(device)         # (N,)
     N, K = X.shape
-    save_path = os.path.join(save_root, "distribution_of_all_columns.png")
-    plt.figure(figsize=(10, 18))
-    for i in range(K):
-        print(X[: i])
-
-    
-    for i in range(K):
-        plt.subplot(K, 1, i+1)
-        plt.hist(X[:, i], bins=100)
-        plt.title(f"Distribution of column {i}")
-        plt.tight_layout()
-    plt.savefig(save_path)
-    plt.close()
 
     dataset = TensorDataset(X, y)
     if is_minibatch:
@@ -735,10 +726,11 @@ def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_ep
         theta = torch.zeros(K, device=device, requires_grad=True)
     else:
         theta = torch.ones(K, device=device, requires_grad=True)
+    tau = torch.tensor(0.0, device=device, requires_grad=True)
     
     threshold = torch.full((K,), 0.5, device=device, requires_grad=True)
 
-    optimizer = create_optimizer(optimizer_type, [theta, threshold], lr)
+    optimizer = create_optimizer(optimizer_type, [theta, threshold, tau], lr)
     requires_closure = optimizer_type.lower() == 'lbfgs'
 
     losses = []
@@ -775,7 +767,7 @@ def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_ep
                         w_neg = N_batch / (2.0 * num_neg)
                         sample_weights = torch.where(y_batch == 1, w_pos, w_neg)
            
-                        hinge_loss = (sample_weights * torch.clamp(1 - y_batch * S, min=0.0)).sum()
+                        hinge_loss = (sample_weights * torch.clamp(1 - y_batch * (S - tau), min=0.0)).sum()
                     else:
                         hinge_loss = torch.tensor(0.0, device=device)
 
@@ -829,6 +821,7 @@ def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_ep
     # Final params
     final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
     final_gamma = torch.sigmoid(threshold).detach().cpu().numpy()
+    final_tau = tau.detach().cpu().numpy()
 
 
     if save_root:
@@ -842,7 +835,7 @@ def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_ep
         plt.close()
         print(f"Loss curve saved to: {os.path.join(save_root, 'smooth_loss_curve.png')}")
 
-    return final_weights, final_gamma
+    return final_weights, final_gamma, final_tau
 
 
 
@@ -1149,7 +1142,8 @@ def main(args):
 
     # sys.stdout = open(os.path.join(save_root, "log.txt"), 'w')
     
-    # Load collected data
+    
+
     load_data_root = args.data_dir
     in_logits, in_labels, in_features, last_layer_weights, last_layer_bias = read_data(load_data_root, True, is_memmap=is_memmap)
     print(args.dataset_name)
@@ -1191,6 +1185,7 @@ def main(args):
 
     vim_dim = min(in_logits.shape[1], in_features.shape[1]-1)
     print(vim_dim)
+    print("NORALIZATION METHOD:", args.normalization)
     
     # Compute model predictions and ground truth (+1 / -1)
     base_model_preds = np.argmax(in_logits, axis=1)
@@ -1249,6 +1244,19 @@ def main(args):
     y_calib = y_true[cali_indices]
 
     scores_raw_eval = np.stack([eval_scores_dict[m] for m in methods_for_ensemble], axis=1)
+
+    save_path = os.path.join(save_root, f"{args.normalization}-distribution_of_all_columns.png")
+    plt.figure(figsize=(10, 18))
+    for i in range(10):
+        plt.subplot(10, 1, i+1)
+        plt.hist(X_calib_normalized[:, i], bins=100)
+        plt.title(f"Distribution of column {i}")
+        plt.tight_layout()
+    plt.savefig(save_path)
+    plt.close()
+
+    
+
     
 
     if args.normalization == "sigmoid":
@@ -1260,7 +1268,8 @@ def main(args):
         mins, denom = norm_params
         X_eval_normalized = (scores_raw_eval - mins) / denom
 
-    X_eval = scores_raw_eval
+
+    
     
     
     print(f"After normalization, X_calib ranges in [{X_calib_normalized.min():.3f}, {X_calib_normalized.max():.3f}]")
@@ -1272,6 +1281,8 @@ def main(args):
     print("\n" + "="*80)
     print("RUNNING ALL THREE ENSEMBLE METHODS FOR COMPARISON")
     print("="*80)
+
+
 
     if args.batch_size != None:
         is_minibatch = True
@@ -1285,7 +1296,7 @@ def main(args):
 
     if args.method in ["all", "smooth"]:
         print("\nTraining ensemble using smooth approximation (Algorithm 1)...")
-        weights_smooth, gamma_smooth = train_smooth_approximation(
+        weights_smooth, gamma_smooth, tau_smooth = train_smooth_approximation(
             X_calib_normalized if args.normalization != "minmax" else X_calib,
             y_calib, 
             beta=args.beta_smooth,
@@ -1303,9 +1314,10 @@ def main(args):
         # Save weights and thresholds
         np.savetxt(f"{save_root}/weights_smooth.csv", weights_smooth, delimiter=",")
         np.savetxt(f"{save_root}/gamma_smooth.csv", gamma_smooth, delimiter=",")
+        np.savetxt(f"{save_root}/tau_smooth.csv", np.array([tau_smooth]), delimiter=",")
         
         # Compute ensemble score
-        ensemble_scores_smooth = np.tanh((X_eval_normalized - gamma_smooth) / args.beta_smooth) @ weights_smooth
+        ensemble_scores_smooth = np.tanh((X_eval_normalized - gamma_smooth) / args.beta_smooth) @ weights_smooth - tau_smooth
 
         # Add to results
         eval_scores_dict["ensemble_smooth"] = ensemble_scores_smooth
@@ -1347,7 +1359,7 @@ def main(args):
 
     if args.method in ["all", "linear"]:
         print("\nTraining ensemble using ranking surrogate loss (Algorithm 3)...")
-        weights_linear = train_linear_combination(
+        weights_linear, tau_linear = train_linear_combination(
             X_calib_normalized if args.normalization != "minmax" else X_calib,
             y_calib, 
             lr=args.ensemble_lr, 
@@ -1363,10 +1375,11 @@ def main(args):
         
         # Save weights and thresholds
         np.savetxt(f"{save_root}/weights_linear.csv", weights_linear, delimiter=",")
+        np.savetxt(f"{save_root}/tau_linear.csv", np.array([tau_linear]), delimiter=",")
         
         # Compute ensemble scores using the learned scoring function
         # S(x) = sum_k ω_k (g_k(x) - γ_k)
-        ensemble_scores_linear = X_eval_normalized @ weights_linear
+        ensemble_scores_linear = X_eval_normalized @ weights_linear - tau_linear
         
         # Add to results for RC curve generation
         eval_scores_dict["ensemble_linear"] = ensemble_scores_linear
@@ -1515,19 +1528,19 @@ if __name__ == "__main__":
         help="Optimizer type for ranking method. Recommendations: adamw (robust), lbfgs (fast convergence), rmsprop (stable)"
     )
     parser.add_argument(
-        "--reg_lambda_smooth", type=float, default=1e-4,
+        "--reg_lambda_smooth", type=float, default=0,
         help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
     )
     parser.add_argument(
-        "--reg_lambda_ranking", type=float, default=1e-4,
+        "--reg_lambda_ranking", type=float, default=0,
         help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
     )
     parser.add_argument(
-        "--reg_lambda_hybrid", type=float, default=1e-4,
+        "--reg_lambda_hybrid", type=float, default=0,
         help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
     )
     parser.add_argument(
-        "--reg_lambda_linear", type=float, default=1e-4,
+        "--reg_lambda_linear", type=float, default=0,
         help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
     )
     parser.add_argument(
@@ -1538,7 +1551,7 @@ if __name__ == "__main__":
         "--method", type =str, default="all"
     )
     parser.add_argument(
-        "--save_root", type =str, default="/scratch.global/chen8596/DATASET_RESULT"
+        "--save_root", type =str, default="/scratch.global/chen8596/check"
     )
     parser.add_argument("--function_list", nargs="+", default=None,
                     help="list of functions, e.g. --function_list max_logit max_sr doctor")
