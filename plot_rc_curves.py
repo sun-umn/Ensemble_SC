@@ -146,22 +146,6 @@ def calculate_score_residual(
             CF_METHOD_STR_LIST.append(method_name)
             PLOT_SYMBOL_DICT[method_name] = [2, None, r"$SR_{ent}$", "solid"]
 
-    # --- Method: vim_residual ---
-    # if "vim_residual" in function_list:
-    #     ec = EmpiricalCovariance(assume_centered=True)
-    #     ec.fit(in_d_sampled_features - u)
-    #     eig_vals, eigen_vectors = np.linalg.eig(ec.covariance_)
-    #     NS = np.ascontiguousarray(
-    #         (eigen_vectors.T[np.argsort(eig_vals * -1)[vim_dim:]]).T)
-    #     vim_res_scores = (-1) * np.linalg.norm(np.matmul(features - u, NS), axis=-1)
-        # vim_res_residuals = max_logit_residuals
-        # method_name = "vim_residual"
-        # scores_dict[method_name] = vim_res_scores
-        # residuals_dict[method_name] = vim_res_residuals
-        # if method_name not in CF_METHOD_STR_LIST:
-        #     CF_METHOD_STR_LIST.append(method_name)
-        #     PLOT_SYMBOL_DICT[method_name] = [5, None, r"$Vim_{res}$", "dashed"]
-    
     # --- Method: vim ---
     if "vim" in function_list:
         ec = EmpiricalCovariance(assume_centered=True)
@@ -232,22 +216,6 @@ def calculate_score_residual(
         if method_name not in CF_METHOD_STR_LIST:
             CF_METHOD_STR_LIST.append(method_name)
             PLOT_SYMBOL_DICT[method_name] = [9, None, r"$Energy$", "dashed"]
-
-    # --- Method: ReAct ---
-    # if "ReAct" in function_list:
-    #     c = np.quantile(clean_set_features, 0.9)
-    #     react_features = np.clip(features, a_min=None, a_max=c)
-    #     react_logits = react_features @ weights.T + bias
-    #     react_energy_score = torch.logsumexp(
-    #         torch.from_numpy(react_logits).to(dtype=torch.float), 
-    #     dim=-1).numpy()
-    #     react_residuals = max_logit_residuals
-    #     method_name = "ReAct"
-    #     scores_dict[method_name] = react_energy_score
-    #     residuals_dict[method_name] = react_residuals
-    #     if method_name not in CF_METHOD_STR_LIST:
-    #         CF_METHOD_STR_LIST.append(method_name)
-    #         PLOT_SYMBOL_DICT[method_name] = [0, None, r"$ReAct$", "dashed"]
 
     # --- Method: raw_margin ---
     if "raw_margin" in function_list:
@@ -576,6 +544,482 @@ def make_balanced_loader(X, y, batch_size):
     sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
     dataset = TensorDataset(X, y)
     return DataLoader(dataset, batch_size=batch_size, sampler=sampler)
+
+
+# ============================================================================
+# AURC Loss Related Functions (Based on Zhou et al. ICML 2025)
+# ============================================================================
+
+def soft_rank(scores, tau=0.1):
+    """
+    Differentiable soft ranking using sigmoid approximation.
+    
+    Based on: Zhou et al. "A Novel Characterization of the Population Area Under 
+    the Risk Coverage Curve (AURC) and Rates of Finite Sample Estimators" ICML 2025
+    
+    Args:
+        scores: (N,) tensor of confidence scores
+        tau: Temperature parameter for sigmoid (smaller = sharper ranking)
+    
+    Returns:
+        soft_ranks: (N,) tensor of soft ranks (1 to N, where higher rank = higher score)
+    """
+    n = scores.shape[0]
+    # Pairwise comparison: P(score_i > score_j)
+    diff = scores.unsqueeze(1) - scores.unsqueeze(0)  # [N, N]
+    prob_greater = torch.sigmoid(diff / tau)
+    # Rank ≈ number of samples with lower scores + 1
+    soft_ranks = prob_greater.sum(dim=1)
+    return soft_ranks
+
+
+def compute_aurc_weights_digamma(ranks, n, device='cpu'):
+    """
+    Compute AURC weights using digamma function.
+    
+    α̂_i = ψ(n+1) - ψ(n - r_i + 1) = H_n - H_{n-r_i}
+    
+    Based on Equation (13) in Zhou et al. ICML 2025
+    
+    Args:
+        ranks: (N,) tensor of ranks (can be soft ranks)
+        n: Total number of samples
+        device: Device for computation
+    
+    Returns:
+        alpha: (N,) tensor of AURC weights
+    """
+    # Use digamma function: ψ(x) = d/dx ln(Γ(x))
+    # α̂_i = ψ(n+1) - ψ(n - r_i + 1)
+    psi_n_plus_1 = torch.digamma(torch.tensor(n + 1.0, device=device))
+    psi_n_minus_r = torch.digamma(n - ranks + 1 + 1e-8)  # Add small epsilon for numerical stability
+    alpha = psi_n_plus_1 - psi_n_minus_r
+    return alpha
+
+
+def compute_aurc_weights_harmonic(ranks, n, device='cpu'):
+    """
+    Compute AURC weights using harmonic number approximation.
+    
+    α̂_i ≈ ln(n+1) - ln(n - r_i + 1) for large n
+    
+    This is a simpler approximation that avoids digamma function.
+    
+    Args:
+        ranks: (N,) tensor of ranks
+        n: Total number of samples
+        device: Device for computation
+    
+    Returns:
+        alpha: (N,) tensor of AURC weights
+    """
+    # Approximate: H_n ≈ ln(n) + γ, so H_n - H_{n-r} ≈ ln(n) - ln(n-r)
+    alpha = torch.log(torch.tensor(n + 1.0, device=device)) - torch.log(n - ranks + 1 + 1e-8)
+    return alpha
+
+
+def compute_aurc_weights_alternative(ranks, n, device='cpu'):
+    """
+    Alternative AURC weight estimator α̂'_i = -ln(1 - r_i/(n+1))
+    
+    Based on Equation (18) in Zhou et al. ICML 2025
+    This provides a lower bound to the primary estimator.
+    
+    Args:
+        ranks: (N,) tensor of ranks
+        n: Total number of samples
+        device: Device for computation
+    
+    Returns:
+        alpha: (N,) tensor of AURC weights
+    """
+    alpha = -torch.log(1 - ranks / (n + 1) + 1e-8)
+    return alpha
+
+
+def train_aurc_loss(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu',
+                    weight_norm='sigmoid', reg_lambda=1e-4, optimizer_type='adam',
+                    save_root=None, tau_soft=0.1, aurc_weight_type='digamma',
+                    is_minibatch=False, batch_size=1024):
+    """
+    Train ensemble using AURC Loss (Linear Combination).
+    
+    Directly optimizes the population AURC plug-in estimator:
+        AURC = (1/N) Σ α̂_i · ℓ_i
+    
+    where α̂_i = H_n - H_{n-r_i} and ℓ_i is the 0/1 loss.
+    
+    Based on Zhou et al. "A Novel Characterization of the Population Area Under 
+    the Risk Coverage Curve (AURC)" ICML 2025
+    
+    Args:
+        scores_matrix: (N, K) matrix of base selector scores (normalized to [0,1])
+        y_true: (N,) array of selection labels (+1 for correct, -1 for incorrect)
+        lr: Learning rate
+        num_epochs: Number of training epochs
+        device: 'cpu' or 'cuda'
+        weight_norm: Weight normalization method
+        reg_lambda: L2 regularization coefficient
+        optimizer_type: Optimizer type
+        save_root: Directory to save plots
+        tau_soft: Temperature for soft ranking
+        aurc_weight_type: 'digamma', 'harmonic', or 'alternative'
+        is_minibatch: Whether to use minibatch training
+        batch_size: Batch size for minibatch training
+    
+    Returns:
+        weights: (K,) array of learned ensemble weights
+    """
+    X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
+    y = torch.from_numpy(y_true).float().to(device)         # (N,)
+    N, K = X.shape
+    
+    # Convert labels to 0/1 loss: y=+1 (correct) -> loss=0, y=-1 (incorrect) -> loss=1
+    losses_01 = ((1 - y) / 2).detach()  # Fixed, no gradient needed
+    
+    dataset = TensorDataset(X, y, losses_01)
+    if is_minibatch:
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    else:
+        loader = [(X, y, losses_01)]
+    
+    # Initialize parameters
+    if weight_norm == 'sigmoid':
+        theta = torch.zeros(K, device=device, requires_grad=True)
+    else:
+        theta = torch.ones(K, device=device, requires_grad=True)
+    
+    optimizer = create_optimizer(optimizer_type, [theta], lr)
+    requires_closure = optimizer_type.lower() == 'lbfgs'
+    
+    loss_history = []
+    aurc_history = []
+    
+    if is_minibatch:
+        effective_updates_per_epoch = max(1, N // batch_size)
+        adjusted_epochs = max(1, num_epochs // effective_updates_per_epoch)
+    else:
+        adjusted_epochs = num_epochs
+    
+    for epoch in range(adjusted_epochs):
+        epoch_loss = 0.0
+        epoch_aurc = 0.0
+        num_batches = 0
+        
+        for batch_data in loader:
+            X_batch, y_batch, losses_batch = batch_data
+            N_batch = len(y_batch)
+            
+            if requires_closure:
+                logged_loss = None
+                logged_aurc = None
+                
+                def closure():
+                    nonlocal logged_loss, logged_aurc
+                    optimizer.zero_grad()
+                    
+                    # Compute ensemble confidence scores
+                    omega = apply_weight_normalization(theta, weight_norm)
+                    confidence = X_batch @ omega  # (N_batch,)
+                    
+                    # Compute soft ranks (differentiable)
+                    soft_ranks = soft_rank(confidence, tau=tau_soft)
+                    
+                    # Compute AURC weights
+                    if aurc_weight_type == 'digamma':
+                        alpha = compute_aurc_weights_digamma(soft_ranks, N_batch, device)
+                    elif aurc_weight_type == 'harmonic':
+                        alpha = compute_aurc_weights_harmonic(soft_ranks, N_batch, device)
+                    else:  # alternative
+                        alpha = compute_aurc_weights_alternative(soft_ranks, N_batch, device)
+                    
+                    # AURC Loss = (1/N) Σ α_i · ℓ_i
+                    aurc_loss = (alpha * losses_batch).mean()
+                    
+                    # L2 regularization towards uniform weights
+                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
+                    total_loss = aurc_loss + reg_lambda * l2_reg
+                    
+                    logged_loss = total_loss.detach()
+                    logged_aurc = aurc_loss.detach()
+                    
+                    total_loss.backward()
+                    return total_loss
+                
+                optimizer.step(closure)
+                batch_loss = logged_loss.item()
+                batch_aurc = logged_aurc.item()
+            else:
+                optimizer.zero_grad()
+                
+                # Compute ensemble confidence scores
+                omega = apply_weight_normalization(theta, weight_norm)
+                confidence = X_batch @ omega
+                
+                # Compute soft ranks
+                soft_ranks = soft_rank(confidence, tau=tau_soft)
+                
+                # Compute AURC weights
+                if aurc_weight_type == 'digamma':
+                    alpha = compute_aurc_weights_digamma(soft_ranks, N_batch, device)
+                elif aurc_weight_type == 'harmonic':
+                    alpha = compute_aurc_weights_harmonic(soft_ranks, N_batch, device)
+                else:
+                    alpha = compute_aurc_weights_alternative(soft_ranks, N_batch, device)
+                
+                # AURC Loss
+                aurc_loss = (alpha * losses_batch).mean()
+                
+                # Regularization
+                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
+                total_loss = aurc_loss + reg_lambda * l2_reg
+                
+                total_loss.backward()
+                torch.nn.utils.clip_grad_norm_([theta], max_norm=1.0)
+                optimizer.step()
+                
+                batch_loss = total_loss.item()
+                batch_aurc = aurc_loss.item()
+            
+            epoch_loss += batch_loss
+            epoch_aurc += batch_aurc
+            num_batches += 1
+        
+        avg_loss = epoch_loss / max(1, num_batches)
+        avg_aurc = epoch_aurc / max(1, num_batches)
+        loss_history.append(avg_loss)
+        aurc_history.append(avg_aurc)
+        
+        if (epoch + 1) % 10 == 0:
+            print(f"[AURC-Linear] Epoch {epoch+1}/{adjusted_epochs}, "
+                  f"Total Loss: {avg_loss:.6f}, AURC Loss: {avg_aurc:.6f}")
+    
+    final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
+    print(f"Learned weights (AURC-Linear): {final_weights}")
+    
+    if save_root:
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+        
+        axes[0].plot(range(1, len(loss_history) + 1), loss_history, 'b-', linewidth=2)
+        axes[0].set_xlabel('Epoch')
+        axes[0].set_ylabel('Total Loss')
+        axes[0].set_title('Total Loss (AURC + Regularization)')
+        axes[0].grid(True, alpha=0.3)
+        
+        axes[1].plot(range(1, len(aurc_history) + 1), aurc_history, 'r-', linewidth=2)
+        axes[1].set_xlabel('Epoch')
+        axes[1].set_ylabel('AURC Loss')
+        axes[1].set_title('AURC Loss Only')
+        axes[1].grid(True, alpha=0.3)
+        
+        plt.tight_layout()
+        plt.savefig(os.path.join(save_root, "aurc_linear_loss_curve.png"), dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"Loss curve saved to: {os.path.join(save_root, 'aurc_linear_loss_curve.png')}")
+    
+    return final_weights
+
+
+def train_aurc_with_threshold(scores_matrix, y_true, beta=1.0, lr=1e-3, num_epochs=100,
+                               device='cpu', weight_norm='sigmoid', reg_lambda=1e-4,
+                               optimizer_type='adam', save_root=None, tau_soft=0.1,
+                               aurc_weight_type='digamma', is_minibatch=False, batch_size=1024):
+    """
+    Train ensemble using AURC Loss with learnable thresholds (Smooth Approximation).
+    
+    g(x) = Σₖ ωₖ · tanh((gₖ(x) - γₖ) / β)
+    
+    Optimizes:
+        AURC = (1/N) Σ α̂_i · ℓ_i
+    
+    where the confidence is computed using tanh transformation with learnable thresholds.
+    
+    Args:
+        scores_matrix: (N, K) matrix of base selector scores (normalized to [0,1])
+        y_true: (N,) array of selection labels (+1 for correct, -1 for incorrect)
+        beta: Temperature for tanh transformation
+        lr: Learning rate
+        num_epochs: Number of training epochs
+        device: 'cpu' or 'cuda'
+        weight_norm: Weight normalization method
+        reg_lambda: L2 regularization coefficient
+        optimizer_type: Optimizer type
+        save_root: Directory to save plots
+        tau_soft: Temperature for soft ranking
+        aurc_weight_type: 'digamma', 'harmonic', or 'alternative'
+        is_minibatch: Whether to use minibatch training
+        batch_size: Batch size for minibatch training
+    
+    Returns:
+        weights: (K,) array of learned ensemble weights
+        gamma: (K,) array of learned thresholds
+    """
+    X = torch.from_numpy(scores_matrix).float().to(device)  # (N, K)
+    y = torch.from_numpy(y_true).float().to(device)         # (N,)
+    N, K = X.shape
+    
+    # Convert labels to 0/1 loss
+    losses_01 = ((1 - y) / 2).detach()
+    
+    dataset = TensorDataset(X, y, losses_01)
+    if is_minibatch:
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    else:
+        loader = [(X, y, losses_01)]
+    
+    # Initialize parameters
+    if weight_norm == 'sigmoid':
+        theta = torch.zeros(K, device=device, requires_grad=True)
+    else:
+        theta = torch.ones(K, device=device, requires_grad=True)
+    
+    # Learnable thresholds (initialized to 0.5, will be passed through sigmoid)
+    threshold = torch.zeros(K, device=device, requires_grad=True)  # sigmoid(0) = 0.5
+    
+    optimizer = create_optimizer(optimizer_type, [theta, threshold], lr)
+    requires_closure = optimizer_type.lower() == 'lbfgs'
+    
+    loss_history = []
+    aurc_history = []
+    
+    if is_minibatch:
+        effective_updates_per_epoch = max(1, N // batch_size)
+        adjusted_epochs = max(1, num_epochs // effective_updates_per_epoch)
+    else:
+        adjusted_epochs = num_epochs
+    
+    for epoch in range(adjusted_epochs):
+        epoch_loss = 0.0
+        epoch_aurc = 0.0
+        num_batches = 0
+        
+        for batch_data in loader:
+            X_batch, y_batch, losses_batch = batch_data
+            N_batch = len(y_batch)
+            
+            if requires_closure:
+                logged_loss = None
+                logged_aurc = None
+                
+                def closure():
+                    nonlocal logged_loss, logged_aurc
+                    optimizer.zero_grad()
+                    
+                    omega = apply_weight_normalization(theta, weight_norm)
+                    gamma = torch.sigmoid(threshold)  # Thresholds in [0, 1]
+                    
+                    # Smooth transformation with learnable thresholds
+                    transformed = torch.tanh((X_batch - gamma) / beta)
+                    confidence = transformed @ omega
+                    
+                    # Soft ranking
+                    soft_ranks = soft_rank(confidence, tau=tau_soft)
+                    
+                    # AURC weights
+                    if aurc_weight_type == 'digamma':
+                        alpha = compute_aurc_weights_digamma(soft_ranks, N_batch, device)
+                    elif aurc_weight_type == 'harmonic':
+                        alpha = compute_aurc_weights_harmonic(soft_ranks, N_batch, device)
+                    else:
+                        alpha = compute_aurc_weights_alternative(soft_ranks, N_batch, device)
+                    
+                    # AURC Loss
+                    aurc_loss = (alpha * losses_batch).mean()
+                    
+                    # Regularization
+                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
+                    total_loss = aurc_loss + reg_lambda * l2_reg
+                    
+                    logged_loss = total_loss.detach()
+                    logged_aurc = aurc_loss.detach()
+                    
+                    total_loss.backward()
+                    return total_loss
+                
+                optimizer.step(closure)
+                batch_loss = logged_loss.item()
+                batch_aurc = logged_aurc.item()
+            else:
+                optimizer.zero_grad()
+                
+                omega = apply_weight_normalization(theta, weight_norm)
+                gamma = torch.sigmoid(threshold)
+                
+                # Smooth transformation
+                transformed = torch.tanh((X_batch - gamma) / beta)
+                confidence = transformed @ omega
+                
+                # Soft ranking
+                soft_ranks = soft_rank(confidence, tau=tau_soft)
+                
+                # AURC weights
+                if aurc_weight_type == 'digamma':
+                    alpha = compute_aurc_weights_digamma(soft_ranks, N_batch, device)
+                elif aurc_weight_type == 'harmonic':
+                    alpha = compute_aurc_weights_harmonic(soft_ranks, N_batch, device)
+                else:
+                    alpha = compute_aurc_weights_alternative(soft_ranks, N_batch, device)
+                
+                # AURC Loss
+                aurc_loss = (alpha * losses_batch).mean()
+                
+                # Regularization
+                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
+                total_loss = aurc_loss + reg_lambda * l2_reg
+                
+                total_loss.backward()
+                torch.nn.utils.clip_grad_norm_([theta, threshold], max_norm=1.0)
+                optimizer.step()
+                
+                batch_loss = total_loss.item()
+                batch_aurc = aurc_loss.item()
+            
+            epoch_loss += batch_loss
+            epoch_aurc += batch_aurc
+            num_batches += 1
+        
+        avg_loss = epoch_loss / max(1, num_batches)
+        avg_aurc = epoch_aurc / max(1, num_batches)
+        loss_history.append(avg_loss)
+        aurc_history.append(avg_aurc)
+        
+        if (epoch + 1) % 10 == 0:
+            print(f"[AURC-Smooth] Epoch {epoch+1}/{adjusted_epochs}, "
+                  f"Total Loss: {avg_loss:.6f}, AURC Loss: {avg_aurc:.6f}")
+    
+    final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
+    final_gamma = torch.sigmoid(threshold).detach().cpu().numpy()
+    
+    print(f"Learned weights (AURC-Smooth): {final_weights}")
+    print(f"Learned thresholds (AURC-Smooth): {final_gamma}")
+    
+    if save_root:
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+        
+        axes[0].plot(range(1, len(loss_history) + 1), loss_history, 'b-', linewidth=2)
+        axes[0].set_xlabel('Epoch')
+        axes[0].set_ylabel('Total Loss')
+        axes[0].set_title('Total Loss (AURC + Regularization)')
+        axes[0].grid(True, alpha=0.3)
+        
+        axes[1].plot(range(1, len(aurc_history) + 1), aurc_history, 'r-', linewidth=2)
+        axes[1].set_xlabel('Epoch')
+        axes[1].set_ylabel('AURC Loss')
+        axes[1].set_title('AURC Loss Only')
+        axes[1].grid(True, alpha=0.3)
+        
+        plt.tight_layout()
+        plt.savefig(os.path.join(save_root, "aurc_smooth_loss_curve.png"), dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"Loss curve saved to: {os.path.join(save_root, 'aurc_smooth_loss_curve.png')}")
+    
+    return final_weights, final_gamma
+
+
+# ============================================================================
+# End of AURC Loss Functions
+# ============================================================================
+
 
 def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu',
                              weight_norm='sigmoid', reg_lambda=1e-4, optimizer_type='adam',
@@ -1127,8 +1571,10 @@ def main(args):
     
     
     save_root = os.path.join(f"{args.save_root}", f"{args.method}", f'{args.dataset_name}', f"Cal-{args.cali_size}", 
-                             f"reg_lambda_smooth-{args.reg_lambda_smooth}", f"ranking-{args.reg_lambda_ranking}", f"hybrid_{args.reg_lambda_hybrid}", f"linear_{args.reg_lambda_linear}",
-                             f"beta_smooth-{args.beta_smooth}_beta_hybrid-{args.beta_hybrid}", 
+                             f"reg_lambda_smooth-{args.reg_lambda_smooth}", f"ranking-{args.reg_lambda_ranking}", 
+                             f"hybrid_{args.reg_lambda_hybrid}", f"linear_{args.reg_lambda_linear}",
+                             f"aurc_{args.reg_lambda_aurc}",  # Added AURC regularization to path
+                             f"beta_smooth-{args.beta_smooth}_beta_hybrid-{args.beta_hybrid}_beta_aurc-{args.beta_aurc}", 
                              f"{method_path}", f"normalization-{args.normalization}",
                              f"weight_norm-{args.weight_norm}", f"optimizer-{args.optimizer}")
     
@@ -1247,7 +1693,7 @@ def main(args):
 
     save_path = os.path.join(save_root, f"{args.normalization}-distribution_of_all_columns.png")
     plt.figure(figsize=(10, 18))
-    for i in range(10):
+    for i in range(min(10, X_calib_normalized.shape[1])):
         plt.subplot(10, 1, i+1)
         plt.hist(X_calib_normalized[:, i], bins=100)
         plt.title(f"Distribution of column {i}")
@@ -1279,7 +1725,7 @@ def main(args):
     
     # Train ensemble using all methods for comparison
     print("\n" + "="*80)
-    print("RUNNING ALL THREE ENSEMBLE METHODS FOR COMPARISON")
+    print("RUNNING ALL ENSEMBLE METHODS FOR COMPARISON")
     print("="*80)
 
 
@@ -1358,7 +1804,7 @@ def main(args):
             PLOT_SYMBOL_DICT["ensemble_ranking"] = [6, "s", r"$Ensemble_{pairwise-ranking}$", "solid"]
 
     if args.method in ["all", "linear"]:
-        print("\nTraining ensemble using ranking surrogate loss (Algorithm 3)...")
+        print("\nTraining ensemble using linear combination...")
         weights_linear, tau_linear = train_linear_combination(
             X_calib_normalized if args.normalization != "minmax" else X_calib,
             y_calib, 
@@ -1423,16 +1869,92 @@ def main(args):
         if "ensemble_hybrid" not in CF_METHOD_STR_LIST:
             CF_METHOD_STR_LIST.append("ensemble_hybrid")
             PLOT_SYMBOL_DICT["ensemble_hybrid"] = [8, "^", r"$Ensemble_{smooth-ranking}$", "dashed"]
+
+    # ============================================================================
+    # NEW: AURC Loss Methods (Based on Zhou et al. ICML 2025)
+    # ============================================================================
+    
+    if args.method in ["all", "aurc", "aurc_linear"]:
+        print("\n" + "="*80)
+        print("Training ensemble using AURC Loss - Linear (Zhou et al. ICML 2025)")
+        print("="*80)
         
-        # Generate RC curve with all available methods for comprehensive comparison
-        # Always include all base methods and any trained ensemble methods
+        weights_aurc_linear = train_aurc_loss(
+            X_calib_normalized,
+            y_calib,
+            lr=args.ensemble_lr,
+            num_epochs=args.ensemble_epochs,
+            device=args.device,
+            weight_norm=args.weight_norm,
+            reg_lambda=args.reg_lambda_aurc,
+            optimizer_type=args.optimizer,
+            save_root=save_root,
+            tau_soft=args.tau_soft,
+            aurc_weight_type=args.aurc_weight_type,
+            is_minibatch=is_minibatch,
+            batch_size=args.batch_size
+        )
+        
+        # Save weights
+        np.savetxt(f"{save_root}/weights_aurc_linear.csv", weights_aurc_linear, delimiter=",")
+        
+        # Compute ensemble scores
+        ensemble_scores_aurc_linear = X_eval_normalized @ weights_aurc_linear
+        
+        # Add to results
+        eval_scores_dict["ensemble_aurc_linear"] = ensemble_scores_aurc_linear
+        eval_residuals_dict["ensemble_aurc_linear"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+        if "ensemble_aurc_linear" not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append("ensemble_aurc_linear")
+            PLOT_SYMBOL_DICT["ensemble_aurc_linear"] = [4, "D", r"$Ensemble_{AURC-linear}$", "solid"]
+    
+    if args.method in ["all", "aurc", "aurc_smooth"]:
+        print("\n" + "="*80)
+        print("Training ensemble using AURC Loss - Smooth (Zhou et al. ICML 2025)")
+        print("="*80)
+        
+        weights_aurc_smooth, gamma_aurc_smooth = train_aurc_with_threshold(
+            X_calib_normalized,
+            y_calib,
+            beta=args.beta_aurc,
+            lr=args.ensemble_lr,
+            num_epochs=args.ensemble_epochs,
+            device=args.device,
+            weight_norm=args.weight_norm,
+            reg_lambda=args.reg_lambda_aurc,
+            optimizer_type=args.optimizer,
+            save_root=save_root,
+            tau_soft=args.tau_soft,
+            aurc_weight_type=args.aurc_weight_type,
+            is_minibatch=is_minibatch,
+            batch_size=args.batch_size
+        )
+        
+        # Save weights and thresholds
+        np.savetxt(f"{save_root}/weights_aurc_smooth.csv", weights_aurc_smooth, delimiter=",")
+        np.savetxt(f"{save_root}/gamma_aurc_smooth.csv", gamma_aurc_smooth, delimiter=",")
+        
+        # Compute ensemble scores with tanh transformation
+        ensemble_scores_aurc_smooth = np.tanh((X_eval_normalized - gamma_aurc_smooth) / args.beta_aurc) @ weights_aurc_smooth
+        
+        # Add to results
+        eval_scores_dict["ensemble_aurc_smooth"] = ensemble_scores_aurc_smooth
+        eval_residuals_dict["ensemble_aurc_smooth"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+        if "ensemble_aurc_smooth" not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append("ensemble_aurc_smooth")
+            PLOT_SYMBOL_DICT["ensemble_aurc_smooth"] = [5, "v", r"$Ensemble_{AURC-smooth}$", "dashed"]
+
+    # ============================================================================
+    # End of AURC Loss Methods
+    # ============================================================================
+        
+    # Generate RC curve with all available methods for comprehensive comparison
     method_name_list = CF_METHOD_STR_LIST.copy()
-    # with open("plot_symbol_dict.pkl", "wb") as f:
-    #     pickle.dump(PLOT_SYMBOL_DICT, f)
     
     # Add any ensemble methods that were trained but might not be in CF_METHOD_STR_LIST
     if args.method == "all":
-        ensemble_methods = ["ensemble_smooth", "ensemble_ranking", "ensemble_hybrid", "ensemble_linear"]
+        ensemble_methods = ["ensemble_smooth", "ensemble_ranking", "ensemble_hybrid", "ensemble_linear",
+                           "ensemble_aurc_linear", "ensemble_aurc_smooth"]
     elif args.method == "hybrid":
         ensemble_methods = ["ensemble_hybrid"]
     elif args.method == "smooth":
@@ -1441,6 +1963,15 @@ def main(args):
         ensemble_methods = ["ensemble_ranking"]
     elif args.method == "linear":
         ensemble_methods = ["ensemble_linear"]
+    elif args.method == "aurc":
+        ensemble_methods = ["ensemble_aurc_linear", "ensemble_aurc_smooth"]
+    elif args.method == "aurc_linear":
+        ensemble_methods = ["ensemble_aurc_linear"]
+    elif args.method == "aurc_smooth":
+        ensemble_methods = ["ensemble_aurc_smooth"]
+    else:
+        ensemble_methods = []
+        
     for ensemble_method in ensemble_methods:
         if ensemble_method in eval_scores_dict and ensemble_method not in method_name_list:
             method_name_list.append(ensemble_method)
@@ -1503,6 +2034,10 @@ if __name__ == "__main__":
         help="Temperature parameter for tanh approximation in hybrid method"
     )
     parser.add_argument(
+        "--beta_aurc", type=float, default=1.0,
+        help="Temperature parameter for tanh approximation in AURC smooth method"
+    )
+    parser.add_argument(
         "--ensemble_lr", type=float, default=1, 
         help="Learning rate for ensemble aggregator training."
     )
@@ -1544,19 +2079,34 @@ if __name__ == "__main__":
         help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
     )
     parser.add_argument(
+        "--reg_lambda_aurc", type=float, default=0,
+        help="L2 regularization coefficient for AURC loss methods. Pulls weights towards uniform distribution 1/K."
+    )
+    parser.add_argument(
+        "--tau_soft", type=float, default=0.1,
+        help="Temperature parameter for soft ranking in AURC loss. Smaller = sharper ranking approximation."
+    )
+    parser.add_argument(
+        "--aurc_weight_type", type=str, default="digamma", 
+        choices=["digamma", "harmonic", "alternative"],
+        help="AURC weight computation method: digamma (exact), harmonic (approximation), alternative (lower bound)"
+    )
+    parser.add_argument(
         "--dataset_name", type=str, default="imagenet")
     parser.add_argument(
         "--mode", type=str, default="val")
     parser.add_argument(
-        "--method", type =str, default="all"
+        "--method", type=str, default="all",
+        choices=["all", "smooth", "ranking", "hybrid", "linear", "aurc", "aurc_linear", "aurc_smooth"],
+        help="Which ensemble method(s) to train. 'aurc' trains both AURC variants."
     )
     parser.add_argument(
-        "--save_root", type =str, default="/scratch.global/chen8596/check"
+        "--save_root", type=str, default="/scratch.global/chen8596/check"
     )
     parser.add_argument("--function_list", nargs="+", default=None,
                     help="list of functions, e.g. --function_list max_logit max_sr doctor")
     parser.add_argument("--batch_size", type=int, default=None,
-                    help="l")
+                    help="Batch size for minibatch training. If None, use full batch.")
 
 
     args = parser.parse_args()
