@@ -35,6 +35,14 @@ def format_float_list(float_list):
         res.append("%.03f" % number)
     return res
 
+
+def format_path_value(value):
+    if isinstance(value, float):
+        if value.is_integer():
+            return str(int(value))
+        return format(value, "g")
+    return str(value)
+
 def calc_aurc_coverage(coverage_array, sc_risk_array, alphas=[0.1,  0.5, 1.0]):
     total_len = len(coverage_array)
     res_list = []
@@ -71,7 +79,8 @@ def sirc(s1, s2, a, b, s1_max=1):
 
 def calculate_score_residual(
     logits, labels, features, weights, bias,
-    clean_set_features, clean_set_logits, vim_dim=64, function_list=None
+    clean_set_features, clean_set_logits, vim_dim=64, function_list=None,
+    knn_exclude_self=False
 ):
 
     if function_list is None:
@@ -184,7 +193,10 @@ def calculate_score_residual(
 
     # --- Method: knn ---
     if "knn" in function_list:
-        K = 2
+        # 1-NN distance to the clean set. When the query set *is* the clean set,
+        # every point matches itself at distance 0, so retrieve one extra
+        # neighbour and drop that self-match.
+        K = 2 if knn_exclude_self else 1
         knn_feats = F.normalize(
             torch.from_numpy(clean_set_features).to(dtype=torch.float), dim=-1, p=2
         ).cpu().numpy()
@@ -250,15 +262,18 @@ def calculate_score_residual(
 
 def read_data(dir, load_classifier_weight=False, is_memmap=False):
     if not is_memmap:
-        raw_logits = np.load(os.path.join(dir, "logits.npy"))
+        try:
+            raw_logits = np.load(os.path.join(dir, "logits.npy"))
+        except:
+            raw_logits = np.load(os.path.join(dir, "pred_logits.npy"))
         labels = np.load(os.path.join(dir, "labels.npy"))
         features = np.load(os.path.join(dir, "features.npy"))
     else:
-        raw_logits = np.memmap(os.path.join(dir, "logits.npy"),
+        raw_logits = np.memmap(os.path.join(dir, "pred_logits.npy"),
                        dtype=np.float32, mode="r", shape=(850000, 1000))
-        labels = np.memmap(os.path.join(dir, "labels.npy"),
+        labels = np.memmap(os.path.join(dir, "pred_labels.npy"),
                         dtype=np.float32, mode="r",  shape=(850000, ))
-        features = np.memmap(os.path.join(dir, "features.npy"),
+        features = np.memmap(os.path.join(dir, "pred_features.npy"),
                         dtype=np.float32, mode="r",  shape=(850000, 2048))
     
 
@@ -638,8 +653,8 @@ def compute_aurc_weights_alternative(ranks, n, device='cpu'):
 
 
 def train_aurc_loss(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu',
-                    weight_norm='sigmoid', reg_lambda=1e-4, optimizer_type='adam',
-                    save_root=None, tau_soft=0.1, aurc_weight_type='digamma',
+                    weight_norm='sigmoid', optimizer_type='adam',
+                    save_root=None, tau_soft=0.1, aurc_weight_type='alternative',
                     is_minibatch=False, batch_size=1024):
     """
     Train ensemble using AURC Loss (Linear Combination).
@@ -659,7 +674,6 @@ def train_aurc_loss(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu'
         num_epochs: Number of training epochs
         device: 'cpu' or 'cuda'
         weight_norm: Weight normalization method
-        reg_lambda: L2 regularization coefficient
         optimizer_type: Optimizer type
         save_root: Directory to save plots
         tau_soft: Temperature for soft ranking
@@ -737,8 +751,7 @@ def train_aurc_loss(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu'
                     aurc_loss = (alpha * losses_batch).mean()
                     
                     # L2 regularization towards uniform weights
-                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                    total_loss = aurc_loss + reg_lambda * l2_reg
+                    total_loss = aurc_loss
                     
                     logged_loss = total_loss.detach()
                     logged_aurc = aurc_loss.detach()
@@ -771,8 +784,7 @@ def train_aurc_loss(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu'
                 aurc_loss = (alpha * losses_batch).mean()
                 
                 # Regularization
-                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                total_loss = aurc_loss + reg_lambda * l2_reg
+                total_loss = aurc_loss
                 
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_([theta], max_norm=1.0)
@@ -821,9 +833,9 @@ def train_aurc_loss(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu'
 
 
 def train_aurc_with_threshold(scores_matrix, y_true, beta=1.0, lr=1e-3, num_epochs=100,
-                               device='cpu', weight_norm='sigmoid', reg_lambda=1e-4,
+                               device='cpu', weight_norm='sigmoid',
                                optimizer_type='adam', save_root=None, tau_soft=0.1,
-                               aurc_weight_type='digamma', is_minibatch=False, batch_size=1024):
+                               aurc_weight_type='alternative', is_minibatch=False, batch_size=1024):
     """
     Train ensemble using AURC Loss with learnable thresholds (Smooth Approximation).
     
@@ -842,7 +854,6 @@ def train_aurc_with_threshold(scores_matrix, y_true, beta=1.0, lr=1e-3, num_epoc
         num_epochs: Number of training epochs
         device: 'cpu' or 'cuda'
         weight_norm: Weight normalization method
-        reg_lambda: L2 regularization coefficient
         optimizer_type: Optimizer type
         save_root: Directory to save plots
         tau_soft: Temperature for soft ranking
@@ -927,8 +938,7 @@ def train_aurc_with_threshold(scores_matrix, y_true, beta=1.0, lr=1e-3, num_epoc
                     aurc_loss = (alpha * losses_batch).mean()
                     
                     # Regularization
-                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                    total_loss = aurc_loss + reg_lambda * l2_reg
+                    total_loss = aurc_loss
                     
                     logged_loss = total_loss.detach()
                     logged_aurc = aurc_loss.detach()
@@ -964,8 +974,7 @@ def train_aurc_with_threshold(scores_matrix, y_true, beta=1.0, lr=1e-3, num_epoc
                 aurc_loss = (alpha * losses_batch).mean()
                 
                 # Regularization
-                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                total_loss = aurc_loss + reg_lambda * l2_reg
+                total_loss = aurc_loss
                 
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_([theta, threshold], max_norm=1.0)
@@ -1021,8 +1030,375 @@ def train_aurc_with_threshold(scores_matrix, y_true, beta=1.0, lr=1e-3, num_epoc
 # ============================================================================
 
 
+# ============================================================================
+# SELE Loss Functions (Based on Franc, Prusa, Voracek, JMLR 2021)
+# "Optimal strategies for reject option classifiers"
+# ============================================================================
+
+def compute_sele_proxy(confidence, losses_01, temperature=1.0):
+    """
+    Compute the smooth SELE proxy loss (Equation 27 from Franc et al.).
+
+    Original (uncertainty-based):
+        ψ_sele = (1/n²) Σ_i Σ_j ℓ_i · log(1 + exp(s(x_j) - s(x_i)))
+
+    Adapted for confidence scores (higher = more confident):
+        ψ_sele,T = (1/n²) Σ_i Σ_j ℓ_i · T log(1 + exp((conf_i - conf_j) / T))
+
+    This penalizes misclassified samples (ℓ_i=1) having high confidence.
+    The temperature-scaled softplus is the standard smoothing form:
+        T * softplus(m / T)
+    which approaches max(0, m) as T -> 0.
+
+    Args:
+        confidence: (N,) tensor of ensemble confidence scores
+        losses_01: (N,) tensor of 0/1 losses (1 for misclassified, 0 for correct)
+        temperature: Positive smoothing temperature for the softplus surrogate
+
+    Returns:
+        sele_loss: scalar tensor
+    """
+    temp = torch.as_tensor(temperature, dtype=confidence.dtype, device=confidence.device)
+    if torch.any(temp <= 0):
+        raise ValueError("SELE proxy temperature must be positive.")
+
+    n = confidence.shape[0]
+    # conf_i - conf_j for all pairs: (N, N)
+    diff = confidence.unsqueeze(1) - confidence.unsqueeze(0)  # [N, N]
+    # Temperature-scaled softplus: T * log(1 + exp((conf_i - conf_j) / T))
+    log_terms = temp * torch.logaddexp(torch.zeros_like(diff), diff / temp)
+    # Weight by ℓ_i (only misclassified samples contribute)
+    # losses_01[i] * log_terms[i, j] summed over i, j
+    weighted = losses_01.unsqueeze(1) * log_terms  # [N, N]
+    sele_loss = weighted.sum() / (n * n)
+    return sele_loss
+
+
+def train_sele_loss(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu',
+                    weight_norm='sigmoid', optimizer_type='adam',
+                    save_root=None, is_minibatch=False, batch_size=1024,
+                    temperature=1.0):
+    """
+    Train ensemble using SELE Loss - Linear Combination.
+
+    Minimizes the smooth SELE proxy (Eq. 27 from Franc et al. JMLR 2021):
+        ψ_sele,T = (1/n²) Σ_i Σ_j ℓ_i · T log(1 + exp((conf_i - conf_j) / T))
+
+    where conf = X @ ω is the ensemble confidence score.
+
+    SELE loss is a tight approximation of AuRC:
+        Δ_sele ≤ AuRC ≤ 2·Δ_sele
+
+    Args:
+        scores_matrix: (N, K) matrix of base selector scores (normalized)
+        y_true: (N,) array of selection labels (+1 for correct, -1 for incorrect)
+        lr: Learning rate
+        num_epochs: Number of training epochs
+        device: 'cpu' or 'cuda'
+        weight_norm: Weight normalization method
+        optimizer_type: Optimizer type
+        save_root: Directory to save plots
+        is_minibatch: Whether to use minibatch training
+        batch_size: Batch size for minibatch training
+        temperature: Positive smoothing temperature for the SELE softplus surrogate
+
+    Returns:
+        weights: (K,) array of learned ensemble weights
+    """
+    X = torch.from_numpy(scores_matrix).float().to(device)
+    y = torch.from_numpy(y_true).float().to(device)
+    N, K = X.shape
+
+    # Convert labels to 0/1 loss: y=+1 (correct) -> loss=0, y=-1 (incorrect) -> loss=1
+    losses_01 = ((1 - y) / 2).detach()
+
+    dataset = TensorDataset(X, y, losses_01)
+    if is_minibatch:
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    else:
+        loader = [(X, y, losses_01)]
+
+    if weight_norm == 'sigmoid':
+        theta = torch.zeros(K, device=device, requires_grad=True)
+    else:
+        theta = torch.ones(K, device=device, requires_grad=True)
+
+    optimizer = create_optimizer(optimizer_type, [theta], lr)
+    requires_closure = optimizer_type.lower() == 'lbfgs'
+
+    loss_history = []
+    sele_history = []
+
+    if is_minibatch:
+        effective_updates_per_epoch = max(1, N // batch_size)
+        adjusted_epochs = max(1, num_epochs // effective_updates_per_epoch)
+    else:
+        adjusted_epochs = num_epochs
+
+    for epoch in range(adjusted_epochs):
+        epoch_loss = 0.0
+        epoch_sele = 0.0
+        num_batches = 0
+
+        for batch_data in loader:
+            X_batch, y_batch, losses_batch = batch_data
+
+            if requires_closure:
+                logged_loss = None
+                logged_sele = None
+
+                def closure():
+                    nonlocal logged_loss, logged_sele
+                    optimizer.zero_grad()
+
+                    omega = apply_weight_normalization(theta, weight_norm)
+                    confidence = X_batch @ omega
+
+                    sele_loss = compute_sele_proxy(
+                        confidence, losses_batch, temperature=temperature
+                    )
+
+                    total_loss = sele_loss
+
+                    logged_loss = total_loss.detach()
+                    logged_sele = sele_loss.detach()
+
+                    total_loss.backward()
+                    return total_loss
+
+                optimizer.step(closure)
+                batch_loss = logged_loss.item()
+                batch_sele = logged_sele.item()
+            else:
+                optimizer.zero_grad()
+
+                omega = apply_weight_normalization(theta, weight_norm)
+                confidence = X_batch @ omega
+
+                sele_loss = compute_sele_proxy(
+                    confidence, losses_batch, temperature=temperature
+                )
+
+                total_loss = sele_loss
+
+                total_loss.backward()
+                torch.nn.utils.clip_grad_norm_([theta], max_norm=1.0)
+                optimizer.step()
+
+                batch_loss = total_loss.item()
+                batch_sele = sele_loss.item()
+
+            epoch_loss += batch_loss
+            epoch_sele += batch_sele
+            num_batches += 1
+
+        avg_loss = epoch_loss / max(1, num_batches)
+        avg_sele = epoch_sele / max(1, num_batches)
+        loss_history.append(avg_loss)
+        sele_history.append(avg_sele)
+
+        if (epoch + 1) % 10 == 0:
+            print(f"[SELE-Linear] Epoch {epoch+1}/{adjusted_epochs}, "
+                  f"Total Loss: {avg_loss:.6f}, SELE Loss: {avg_sele:.6f}")
+
+    final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
+    print(f"Learned weights (SELE-Linear): {final_weights}")
+
+    if save_root:
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+        axes[0].plot(range(1, len(loss_history) + 1), loss_history, 'b-', linewidth=2)
+        axes[0].set_xlabel('Epoch')
+        axes[0].set_ylabel('Total Loss')
+        axes[0].set_title('Total Loss (SELE + Regularization)')
+        axes[0].grid(True, alpha=0.3)
+
+        axes[1].plot(range(1, len(sele_history) + 1), sele_history, 'r-', linewidth=2)
+        axes[1].set_xlabel('Epoch')
+        axes[1].set_ylabel('SELE Loss')
+        axes[1].set_title('SELE Loss Only')
+        axes[1].grid(True, alpha=0.3)
+
+        plt.tight_layout()
+        plt.savefig(os.path.join(save_root, "sele_linear_loss_curve.png"), dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"Loss curve saved to: {os.path.join(save_root, 'sele_linear_loss_curve.png')}")
+
+    return final_weights
+
+
+def train_sele_with_threshold(scores_matrix, y_true, beta=1.0, lr=1e-3, num_epochs=100,
+                               device='cpu', weight_norm='sigmoid',
+                               optimizer_type='adam', save_root=None,
+                               is_minibatch=False, batch_size=1024,
+                               temperature=1.0):
+    """
+    Train ensemble using SELE Loss with learnable thresholds (Smooth Approximation).
+
+    g(x) = Σₖ ωₖ · tanh((gₖ(x) - γₖ) / β)
+
+    Minimizes:
+        ψ_sele,T = (1/n²) Σ_i Σ_j ℓ_i · T log(1 + exp((conf_i - conf_j) / T))
+
+    where confidence is computed using tanh transformation with learnable thresholds.
+
+    Args:
+        scores_matrix: (N, K) matrix of base selector scores (normalized)
+        y_true: (N,) array of selection labels (+1 for correct, -1 for incorrect)
+        beta: Temperature for tanh transformation
+        lr: Learning rate
+        num_epochs: Number of training epochs
+        device: 'cpu' or 'cuda'
+        weight_norm: Weight normalization method
+        optimizer_type: Optimizer type
+        save_root: Directory to save plots
+        is_minibatch: Whether to use minibatch training
+        batch_size: Batch size for minibatch training
+        temperature: Positive smoothing temperature for the SELE softplus surrogate
+
+    Returns:
+        weights: (K,) array of learned ensemble weights
+        gamma: (K,) array of learned thresholds
+    """
+    X = torch.from_numpy(scores_matrix).float().to(device)
+    y = torch.from_numpy(y_true).float().to(device)
+    N, K = X.shape
+
+    losses_01 = ((1 - y) / 2).detach()
+
+    dataset = TensorDataset(X, y, losses_01)
+    if is_minibatch:
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    else:
+        loader = [(X, y, losses_01)]
+
+    if weight_norm == 'sigmoid':
+        theta = torch.zeros(K, device=device, requires_grad=True)
+    else:
+        theta = torch.ones(K, device=device, requires_grad=True)
+
+    threshold = torch.zeros(K, device=device, requires_grad=True)  # sigmoid(0) = 0.5
+
+    optimizer = create_optimizer(optimizer_type, [theta, threshold], lr)
+    requires_closure = optimizer_type.lower() == 'lbfgs'
+
+    loss_history = []
+    sele_history = []
+
+    if is_minibatch:
+        effective_updates_per_epoch = max(1, N // batch_size)
+        adjusted_epochs = max(1, num_epochs // effective_updates_per_epoch)
+    else:
+        adjusted_epochs = num_epochs
+
+    for epoch in range(adjusted_epochs):
+        epoch_loss = 0.0
+        epoch_sele = 0.0
+        num_batches = 0
+
+        for batch_data in loader:
+            X_batch, y_batch, losses_batch = batch_data
+
+            if requires_closure:
+                logged_loss = None
+                logged_sele = None
+
+                def closure():
+                    nonlocal logged_loss, logged_sele
+                    optimizer.zero_grad()
+
+                    omega = apply_weight_normalization(theta, weight_norm)
+                    gamma = torch.sigmoid(threshold)
+
+                    transformed = torch.tanh((X_batch - gamma) / beta)
+                    confidence = transformed @ omega
+
+                    sele_loss = compute_sele_proxy(
+                        confidence, losses_batch, temperature=temperature
+                    )
+
+                    total_loss = sele_loss
+
+                    logged_loss = total_loss.detach()
+                    logged_sele = sele_loss.detach()
+
+                    total_loss.backward()
+                    return total_loss
+
+                optimizer.step(closure)
+                batch_loss = logged_loss.item()
+                batch_sele = logged_sele.item()
+            else:
+                optimizer.zero_grad()
+
+                omega = apply_weight_normalization(theta, weight_norm)
+                gamma = torch.sigmoid(threshold)
+
+                transformed = torch.tanh((X_batch - gamma) / beta)
+                confidence = transformed @ omega
+
+                sele_loss = compute_sele_proxy(
+                    confidence, losses_batch, temperature=temperature
+                )
+
+                total_loss = sele_loss
+
+                total_loss.backward()
+                torch.nn.utils.clip_grad_norm_([theta, threshold], max_norm=1.0)
+                optimizer.step()
+
+                batch_loss = total_loss.item()
+                batch_sele = sele_loss.item()
+
+            epoch_loss += batch_loss
+            epoch_sele += batch_sele
+            num_batches += 1
+
+        avg_loss = epoch_loss / max(1, num_batches)
+        avg_sele = epoch_sele / max(1, num_batches)
+        loss_history.append(avg_loss)
+        sele_history.append(avg_sele)
+
+        if (epoch + 1) % 10 == 0:
+            print(f"[SELE-Smooth] Epoch {epoch+1}/{adjusted_epochs}, "
+                  f"Total Loss: {avg_loss:.6f}, SELE Loss: {avg_sele:.6f}")
+
+    final_weights = apply_weight_normalization(theta.detach(), weight_norm).cpu().numpy()
+    final_gamma = torch.sigmoid(threshold).detach().cpu().numpy()
+
+    print(f"Learned weights (SELE-Smooth): {final_weights}")
+    print(f"Learned thresholds (SELE-Smooth): {final_gamma}")
+
+    if save_root:
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+        axes[0].plot(range(1, len(loss_history) + 1), loss_history, 'b-', linewidth=2)
+        axes[0].set_xlabel('Epoch')
+        axes[0].set_ylabel('Total Loss')
+        axes[0].set_title('Total Loss (SELE + Regularization)')
+        axes[0].grid(True, alpha=0.3)
+
+        axes[1].plot(range(1, len(sele_history) + 1), sele_history, 'r-', linewidth=2)
+        axes[1].set_xlabel('Epoch')
+        axes[1].set_ylabel('SELE Loss')
+        axes[1].set_title('SELE Loss Only')
+        axes[1].grid(True, alpha=0.3)
+
+        plt.tight_layout()
+        plt.savefig(os.path.join(save_root, "sele_smooth_loss_curve.png"), dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"Loss curve saved to: {os.path.join(save_root, 'sele_smooth_loss_curve.png')}")
+
+    return final_weights, final_gamma
+
+
+# ============================================================================
+# End of SELE Loss Functions
+# ============================================================================
+
+
 def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu',
-                             weight_norm='sigmoid', reg_lambda=1e-4, optimizer_type='adam',
+                             weight_norm='sigmoid', optimizer_type='adam',
                              save_root=None, is_minibatch=False, batch_size=1024):
     """
     Algorithm 2: Ensemble Selective Classification - Linear Combination
@@ -1084,8 +1460,7 @@ def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, dev
                     else:
                         hinge_loss = torch.tensor(0.0, device=device)
 
-                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                    total_loss = hinge_loss + reg_lambda * l2_reg
+                    total_loss = hinge_loss
 
                     logged_loss = total_loss.detach()
                     total_loss.backward()
@@ -1105,12 +1480,11 @@ def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, dev
                     w_pos = N_batch / (2.0 * num_pos)
                     w_neg = N_batch / (2.0 * num_neg)
                     sample_weights = torch.where(y_batch == 1, w_pos, w_neg)
-                    hinge_loss = (sample_weights * torch.clamp(1 - y_batch * S, min=0.0)).sum()
+                    hinge_loss = (sample_weights * torch.clamp(1 - y_batch * (S - tau), min=0.0)).sum()
                 else:
                     hinge_loss = torch.tensor(0.0, device=device)
 
-                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                total_loss = hinge_loss + reg_lambda * l2_reg
+                total_loss = hinge_loss
 
                 total_loss.backward()
                 optimizer.step()
@@ -1148,7 +1522,7 @@ def train_linear_combination(scores_matrix, y_true, lr=1e-3, num_epochs=100, dev
 
 
 def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_epochs=100,
-                               device='cpu', weight_norm='sigmoid', reg_lambda=1e-4,
+                               device='cpu', weight_norm='sigmoid',
                                batch_size=1024, optimizer_type='adam', save_root=None,
                                is_minibatch=False):
     
@@ -1215,8 +1589,7 @@ def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_ep
                     else:
                         hinge_loss = torch.tensor(0.0, device=device)
 
-                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                    total_loss = hinge_loss + reg_lambda * l2_reg
+                    total_loss = hinge_loss
                     logged_loss = total_loss.detach()
                     total_loss.backward()
                     return total_loss
@@ -1241,8 +1614,7 @@ def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_ep
                 else:
                     hinge_loss = torch.tensor(0.0, device=device)
 
-                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                total_loss = hinge_loss + reg_lambda * l2_reg
+                total_loss = hinge_loss
 
                 total_loss.backward()
                 optimizer.step()
@@ -1285,7 +1657,7 @@ def train_smooth_approximation(scores_matrix, y_true, beta=10.0, lr=1e-3, num_ep
 
 def train_ranking_surrogate(scores_matrix, y_true, lr=1e-3, num_epochs=1000, device='cpu',
                             save_root=None, weight_norm='sigmoid', optimizer_type='adam',
-                            reg_lambda=1e-4, is_minibatch=False, batch_size=1024):
+                            is_minibatch=False, batch_size=1024):
     """
     Algorithm 3: Ensemble Selective Classification - Ranking Surrogate Loss
     """
@@ -1348,8 +1720,7 @@ def train_ranking_surrogate(scores_matrix, y_true, lr=1e-3, num_epochs=1000, dev
                     else:
                         ranking_loss = torch.tensor(0.0, device=device)
 
-                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                    total_loss = ranking_loss + reg_lambda * l2_reg
+                    total_loss = ranking_loss
                     logged_loss = total_loss.detach()
 
                     total_loss.backward()
@@ -1371,8 +1742,7 @@ def train_ranking_surrogate(scores_matrix, y_true, lr=1e-3, num_epochs=1000, dev
                 else:
                     ranking_loss = torch.tensor(0.0, device=device)
 
-                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                total_loss = ranking_loss + reg_lambda * l2_reg
+                total_loss = ranking_loss
 
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_([theta], max_norm=1.0)
@@ -1406,7 +1776,7 @@ def train_ranking_surrogate(scores_matrix, y_true, lr=1e-3, num_epochs=1000, dev
 
 def train_hybrid_smooth_ranking(scores_matrix, y_true, beta=10.0, lr=1e-3, num_epochs=1000,
                                 device='cpu', save_root=None, weight_norm='sigmoid',
-                                optimizer_type='adam', alpha=0.5, reg_lambda=1e-4,
+                                optimizer_type='adam', alpha=0.5,
                                 is_minibatch=False, batch_size=1024):
     """
     Algorithm 4: Ensemble Selective Classification - Hybrid (Smooth Tanh + Ranking)
@@ -1422,7 +1792,6 @@ def train_hybrid_smooth_ranking(scores_matrix, y_true, beta=10.0, lr=1e-3, num_e
         weight_norm: Weight normalization method ('sigmoid', 'l1', 'l2', 'linf', 'softmax')
         optimizer_type: Optimizer type
         alpha: Balance parameter (not used, kept for compatibility)
-        reg_lambda: L2 regularization coefficient for omega weights
         is_minibatch: Whether to use minibatch training
         batch_size: Size of minibatches if is_minibatch=True
 
@@ -1492,8 +1861,7 @@ def train_hybrid_smooth_ranking(scores_matrix, y_true, beta=10.0, lr=1e-3, num_e
                     else:
                         ranking_loss = torch.tensor(0.0, device=device)
 
-                    l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                    total_loss = ranking_loss + reg_lambda * l2_reg
+                    total_loss = ranking_loss
 
                     logged_loss = total_loss.detach()
                     total_loss.backward()
@@ -1517,8 +1885,7 @@ def train_hybrid_smooth_ranking(scores_matrix, y_true, beta=10.0, lr=1e-3, num_e
                 else:
                     ranking_loss = torch.tensor(0.0, device=device)
 
-                l2_reg = torch.sum((omega - 1.0 / K) ** 2)
-                total_loss = ranking_loss + reg_lambda * l2_reg
+                total_loss = ranking_loss
 
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_([theta, threshold], max_norm=1.0)
@@ -1558,25 +1925,272 @@ def train_hybrid_smooth_ranking(scores_matrix, y_true, beta=10.0, lr=1e-3, num_e
 
     return final_weights, final_gamma
 
+
+# ============================================================================
+# MLP Selector Baseline (learned, feature-embedding based)
+# ============================================================================
+def _normalize_features_median_mad(cali_features, eval_features):
+    """Apply median_mad normalization (median/MAD → sigmoid) fit on cali, applied to both.
+
+    Column-wise, so it works unchanged on either input representation (the MLP
+    baselines feed it logits; see train_mlp_selector)."""
+    med = np.median(cali_features, axis=0, keepdims=True)
+    mad = 1.4826 * np.median(np.abs(cali_features - med), axis=0, keepdims=True) 
+    mad = np.clip(mad, 1e-3, None)
+    cali_norm = expit((cali_features - med) / mad)
+    eval_norm = expit((eval_features - med) / mad)
+    return cali_norm.astype(np.float32), eval_norm.astype(np.float32)
+
+
+# Calibration sets at or above this many samples make the O(N^2) SELE/AURC pairwise
+# losses infeasible in full-batch LBFGS (OOM / >2h wall on cifar10-c ~95k, openimage-o ~34k),
+# so the SELE/AURC MLPs fall back to minibatch Adam. Datasets below the threshold keep the
+# historical full-batch LBFGS path, so their numbers are unchanged. The CE MLP is O(N) and
+# is never affected. Largest full-batch success observed: eyepacs (26,788).
+LARGE_CALI_MINIBATCH_THRESHOLD = 30000
+
+
+def train_mlp_selector(cali_inputs, cali_labels_binary, eval_inputs,
+                       device='cpu', is_small=False,
+                       lbfgs_max_iter=500,
+                       adam_total_steps=3000, batch_size=1024,
+                       lr=1e-3,
+                       optimizer_type='auto',
+                       save_root=None, dataset_name=None,
+                       loss_type='ce', temperature=1.0, tau_soft=0.1,
+                       aurc_weight_type='alternative'):
+    """Learned MLP selector predicting a confidence score from the classifier's logits.
+
+    Input representation: ``cali_inputs``/``eval_inputs`` are the raw logit vectors, not
+    the penultimate feature embedding. Input width is therefore the number of classes,
+    which varies far more across datasets than feature width did (2 for pcam/sst2, 5 for
+    ade/amazon/eyepacs, 1000 for the imagenet family), so the D<=768 architecture branch
+    below now applies to every dataset except the imagenet family.
+
+    Loss variants (``loss_type``):
+      - 'ce'   : cross-entropy on a 2-logit head, returns P(classifier correct). Default;
+                 identical to the original BCE-style baseline (``mlp_selector``).
+      - 'sele' : scalar-head MLP trained with the smooth SELE proxy
+                 ``compute_sele_proxy(s, losses_01, temperature)`` (``mlp_sele``).
+      - 'aurc' : scalar-head MLP trained with the AURC estimator
+                 ``(weight(soft_rank(s, tau_soft)) * losses_01).mean()`` using
+                 ``aurc_weight_type`` in {digamma, harmonic, alternative} (``mlp_aurc``).
+
+    For 'sele'/'aurc' the confidence is the scalar network output ``s(x)`` (higher = more
+    confident) and ``losses_01 = 1 - cali_labels_binary`` (1 for misclassified samples).
+    Both are O(N^2) pairwise losses, so large calibration sets use minibatch Adam (same
+    optimizer policy as the CE path). No L2 regularization (matches the AURC ensemble trainer).
+
+    Architecture (per spec; head width = 2 for 'ce', 1 for 'sele'/'aurc'):
+      - feature_dim <= 768 : Linear(D, 2D) -> ReLU -> Linear(2D, H)        (1 hidden layer)
+      - feature_dim >= 1024: Linear(D, 2D) -> ReLU -> Linear(2D, D) -> ReLU -> Linear(D, H)  (2 hidden)
+
+    Optimizer:
+      - optimizer_type='auto' preserves the historical split:
+        small cali -> full-batch LBFGS, large cali -> stochastic Adam.
+      - optimizer_type='lbfgs' forces full-batch LBFGS regardless of cali size.
+      - any other optimizer_type falls back to a stochastic optimizer over minibatches.
+
+    Saves loss curve to {save_root}/mlp_training_curve.{json,png} when save_root given.
+
+    Returns: (N_eval,) array of P(correct) scores.
+    """
+    import torch.nn as nn
+
+    try:
+        torch.set_num_threads(max(1, os.cpu_count() or 1))
+    except Exception:
+        pass
+
+    cali_norm, eval_norm = _normalize_features_median_mad(cali_inputs, eval_inputs)
+
+    if loss_type not in ("ce", "sele", "aurc"):
+        raise ValueError(f"Unknown loss_type: {loss_type}")
+    out_dim = 2 if loss_type == "ce" else 1
+
+    D = cali_norm.shape[1]
+    if D <= 768:
+        model = nn.Sequential(
+            nn.Linear(D, 2 * D),
+            nn.ReLU(),
+            nn.Linear(2 * D, out_dim),
+        )
+    else:
+        model = nn.Sequential(
+            nn.Linear(D, 2 * D),
+            nn.ReLU(),
+            nn.Linear(2 * D, D),
+            nn.ReLU(),
+            nn.Linear(D, out_dim),
+        )
+    model = model.to(device)
+
+    X = torch.from_numpy(cali_norm).float().to(device)
+    X_eval = torch.from_numpy(eval_norm).float().to(device)
+
+    cali_binary_np = cali_labels_binary.astype(np.int64)
+    if loss_type == "ce":
+        # y = target class (1 = correct, 0 = wrong); trained with cross-entropy.
+        y = torch.from_numpy(cali_binary_np).long().to(device)
+        criterion = torch.nn.CrossEntropyLoss()
+    else:
+        # y = 0/1 loss (1 = misclassified) consumed by the SELE/AURC pairwise objectives.
+        losses_01_np = (1 - cali_binary_np).astype(np.float32)
+        y = torch.from_numpy(losses_01_np).float().to(device)
+        criterion = None
+
+    aurc_weight_fns = {
+        "digamma": compute_aurc_weights_digamma,
+        "harmonic": compute_aurc_weights_harmonic,
+        "alternative": compute_aurc_weights_alternative,
+    }
+    if loss_type == "aurc" and aurc_weight_type not in aurc_weight_fns:
+        raise ValueError(f"Unknown aurc_weight_type: {aurc_weight_type}")
+
+    loss_steps = []
+    loss_values = []
+
+    def forward_loss(X_batch, y_batch):
+        out = model(X_batch)
+        if loss_type == "ce":
+            return criterion(out, y_batch)
+        confidence = out.squeeze(-1)          # scalar confidence s(x)
+        losses_01 = y_batch                   # 0/1 loss labels
+        if loss_type == "sele":
+            return compute_sele_proxy(confidence, losses_01, temperature=temperature)
+        # loss_type == "aurc"
+        n_batch = confidence.shape[0]
+        ranks = soft_rank(confidence, tau=tau_soft)
+        alpha = aurc_weight_fns[aurc_weight_type](ranks, n_batch, device)
+        return (alpha * losses_01).mean()
+
+    def record_loss(step_idx, loss_value, prefix, total_steps=None, log_every=50):
+        loss_steps.append(step_idx)
+        loss_values.append(float(loss_value.item()))
+        if step_idx % log_every != 0:
+            return
+        if total_steps is None:
+            print(f"[{prefix}] step {step_idx}, loss={loss_value.item():.4f}")
+        else:
+            print(f"[{prefix}] step {step_idx}/{total_steps}, loss={loss_value.item():.4f}")
+
+    optimizer_name = (optimizer_type or "auto").lower()
+    use_lbfgs = optimizer_name == "lbfgs" or (optimizer_name == "auto" and is_small)
+
+    if use_lbfgs:
+        optimizer = torch.optim.LBFGS(
+            model.parameters(),
+            max_iter=lbfgs_max_iter,
+            history_size=10,
+            line_search_fn='strong_wolfe',
+        )
+        step_counter = [0]
+
+        def closure():
+            optimizer.zero_grad()
+            loss = forward_loss(X, y)
+            loss.backward()
+            step_counter[0] += 1
+            record_loss(step_counter[0], loss, "MLP-LBFGS", total_steps=None, log_every=50)
+            return loss
+
+        optimizer.step(closure)
+        opt_name = "lbfgs"
+        print(f"[MLP-LBFGS] done after {step_counter[0]} steps, final_loss={loss_values[-1]:.4f}")
+    else:
+        optimizer = create_optimizer(optimizer_name, model.parameters(), lr)
+        dataset = TensorDataset(X, y)
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+        step = 0
+        while step < adam_total_steps:
+            for X_b, y_b in loader:
+                if step >= adam_total_steps:
+                    break
+                optimizer.zero_grad()
+                loss = forward_loss(X_b, y_b)
+                loss.backward()
+                optimizer.step()
+                step += 1
+                record_loss(step, loss, "MLP-{}".format(optimizer_name.upper()), total_steps=adam_total_steps, log_every=200)
+        opt_name = optimizer_name
+        print(f"[MLP-{optimizer_name.upper()}] done after {step} steps, final_loss={loss_values[-1]:.4f}")
+
+    if save_root is not None:
+        os.makedirs(save_root, exist_ok=True)
+        curve_json = os.path.join(save_root, "mlp_training_curve.json")
+        with open(curve_json, "w") as f:
+            json.dump({
+                "optimizer": opt_name,
+                "is_small_cali": is_small,
+                "dataset": dataset_name,
+                "feature_dim": int(D),
+                "n_calib": int(X.shape[0]),
+                "steps": loss_steps,
+                "losses": loss_values,
+            }, f)
+        try:
+            fig, ax = plt.subplots(figsize=(6, 4))
+            ax.plot(loss_steps, loss_values, linewidth=1)
+            ax.set_xlabel("step")
+            ax.set_ylabel(f"{loss_type.upper()} loss")
+            title = f"MLP ({loss_type}) training curve ({opt_name.upper()})"
+            if dataset_name:
+                title = f"{dataset_name} — " + title
+            ax.set_title(title)
+            ax.grid(True, alpha=0.3)
+            plt.tight_layout()
+            fig.savefig(os.path.join(save_root, "mlp_training_curve.png"), dpi=100)
+            plt.close(fig)
+        except Exception as e:
+            print(f"[MLP] failed to save training curve png: {e}")
+
+    model.eval()
+    with torch.no_grad():
+        if loss_type == "ce":
+            logits_eval = model(X_eval)
+            scores = torch.softmax(logits_eval, dim=1)[:, 1]   # P(correct), higher = confident
+        else:
+            scores = model(X_eval).squeeze(-1)                 # scalar confidence, higher = confident
+    return scores.cpu().numpy()
+
+
 def main(args):
     # set the random seed
-    sd = 42
+    sd = args.seed
     torch.manual_seed(sd)
-    np.random.seed(sd)  
+    np.random.seed(sd)
 
     if args.function_list == None:
         method_path = "method-all_methods"
     else:
         method_path = f"method-{len(args.function_list)}"
+
+    def resolve_param(specific_value, fallback_value):
+        return fallback_value if specific_value is None else specific_value
+
+    tau_soft_linear = resolve_param(args.tau_soft_linear, args.tau_soft)
+    tau_soft_smooth = resolve_param(args.tau_soft_smooth, args.tau_soft)
+    beta_aurc_linear = resolve_param(args.beta_aurc_linear, args.beta_aurc)
+    beta_aurc_smooth = resolve_param(args.beta_aurc_smooth, args.beta_aurc)
+    aurc_weight_type_linear = resolve_param(args.aurc_weight_type_linear, args.aurc_weight_type)
+    aurc_weight_type_smooth = resolve_param(args.aurc_weight_type_smooth, args.aurc_weight_type)
+
+    beta_sele_linear = resolve_param(args.beta_sele_linear, args.beta_sele)
+    beta_sele_smooth = resolve_param(args.beta_sele_smooth, args.beta_sele)
+    temp_sele_linear = resolve_param(args.temp_sele_linear, args.temp_sele)
+    temp_sele_smooth = resolve_param(args.temp_sele_smooth, args.temp_sele)
+
+    # Learned-MLP loss variants: SELE-MLP temperature, AURC-MLP soft-rank temp + weight type.
+    temp_mlp_sele = resolve_param(args.temp_mlp_sele, args.temp_sele)
+    tau_soft_mlp_aurc = resolve_param(args.tau_soft_mlp_aurc, args.tau_soft)
+    aurc_weight_type_mlp = resolve_param(args.aurc_weight_type_mlp, args.aurc_weight_type)
     
     
-    save_root = os.path.join(f"{args.save_root}", f"{args.method}", f'{args.dataset_name}', f"Cal-{args.cali_size}", 
-                             f"reg_lambda_smooth-{args.reg_lambda_smooth}", f"ranking-{args.reg_lambda_ranking}", 
-                             f"hybrid_{args.reg_lambda_hybrid}", f"linear_{args.reg_lambda_linear}",
-                             f"aurc_{args.reg_lambda_aurc}",  # Added AURC regularization to path
-                             f"beta_smooth-{args.beta_smooth}_beta_hybrid-{args.beta_hybrid}_beta_aurc-{args.beta_aurc}", 
-                             f"{method_path}", f"normalization-{args.normalization}",
-                             f"weight_norm-{args.weight_norm}", f"optimizer-{args.optimizer}")
+    # main_experiment.py builds the full leaf dir and passes it in as --save_root.
+    # Only append repeat-N here.
+    save_root = args.save_root
+    if args.repeat is not None:
+        save_root = os.path.join(save_root, f"repeat-{args.repeat}")
     
 
     
@@ -1652,7 +2266,8 @@ def main(args):
     function_list = args.function_list
     cali_scores_dict, _ = calculate_score_residual(
         cali_logits, cali_labels, cali_features, last_layer_weights, last_layer_bias,
-        clean_set_features=cali_features, clean_set_logits=cali_logits, vim_dim=vim_dim, function_list=function_list
+        clean_set_features=cali_features, clean_set_logits=cali_logits, vim_dim=vim_dim, function_list=function_list,
+        knn_exclude_self=True
     )
     eval_scores_dict, eval_residuals_dict = calculate_score_residual(
         to_use_logits, to_use_labels, to_use_features, last_layer_weights, last_layer_bias,
@@ -1669,7 +2284,7 @@ def main(args):
         scores_matrix_normalized = 1 / (1 + np.exp(-scores_raw))
         scores_matrix = scores_raw
         norm_params = None
-    elif args.normalization == "guanchen":
+    elif args.normalization == "median_mad":
         med = np.median(scores_raw, axis=0, keepdims=True)
         mad = 1.4826 * np.median(np.abs(scores_raw - med), axis=0, keepdims=True) + 1e-6
         mad = np.clip(mad, 1e-3, None)
@@ -1677,6 +2292,18 @@ def main(args):
         scores_matrix_normalized = expit(scores_mad)
         scores_matrix = scores_raw
         norm_params = (med, mad)
+    elif args.normalization == "mean_std":
+        # Reviewer probe: median_mad with the median swapped for the mean and the
+        # MAD for the standard deviation. 1.4826*MAD estimates sigma for Gaussian
+        # data, so the two agree on a clean column and diverge only through the
+        # tails — which is exactly the comparison being asked for. Everything
+        # downstream (the sigmoid, the clip guard) is left identical.
+        mu = scores_raw.mean(axis=0, keepdims=True)
+        sd = scores_raw.std(axis=0, keepdims=True) + 1e-6
+        sd = np.clip(sd, 1e-3, None)
+        scores_matrix_normalized = expit((scores_raw - mu) / sd)
+        scores_matrix = scores_raw
+        norm_params = (mu, sd)
     else:  # minmax
         mins = scores_raw.min(axis=0, keepdims=True)
         maxs = scores_raw.max(axis=0, keepdims=True)
@@ -1707,9 +2334,12 @@ def main(args):
 
     if args.normalization == "sigmoid":
         X_eval_normalized = 1 / (1 + np.exp(-scores_raw_eval))
-    elif args.normalization == "guanchen":
+    elif args.normalization == "median_mad":
         med, mad = norm_params
         X_eval_normalized = expit((scores_raw_eval - med) / mad)
+    elif args.normalization == "mean_std":
+        mu, sd = norm_params
+        X_eval_normalized = expit((scores_raw_eval - mu) / sd)
     else:  # minmax
         mins, denom = norm_params
         X_eval_normalized = (scores_raw_eval - mins) / denom
@@ -1729,7 +2359,6 @@ def main(args):
     print("="*80)
 
 
-
     if args.batch_size != None:
         is_minibatch = True
     else:
@@ -1737,10 +2366,7 @@ def main(args):
     
     # Method 1: Smooth Approximation (Algorithm 1)
 
-
-
-
-    if args.method in ["all", "smooth"]:
+    if args.method in ["all", "main", "ensemble_smooth"]:
         print("\nTraining ensemble using smooth approximation (Algorithm 1)...")
         weights_smooth, gamma_smooth, tau_smooth = train_smooth_approximation(
             X_calib_normalized if args.normalization != "minmax" else X_calib,
@@ -1751,7 +2377,6 @@ def main(args):
             device=args.device,
             weight_norm=args.weight_norm,
             optimizer_type=args.optimizer,
-            reg_lambda=args.reg_lambda_smooth,
             is_minibatch=is_minibatch,
             save_root=save_root,
             batch_size=args.batch_size
@@ -1772,38 +2397,37 @@ def main(args):
             CF_METHOD_STR_LIST.append("ensemble_smooth")
             PLOT_SYMBOL_DICT["ensemble_smooth"] = [2, "x", r"$Ensemble_{smooth-hinge}$", "solid"]
         
-    # Method 2: Ranking Surrogate Loss (Algorithm 3)
-    if args.method in ["all", "ranking"]:
-        print("\nTraining ensemble using ranking surrogate loss (Algorithm 3)...")
-        weights_ranking = train_ranking_surrogate(
-            X_calib_normalized,  # Must be normalized to [0,1]
-            y_calib,
-            lr=args.ensemble_lr,
-            num_epochs=args.ensemble_epochs,
-            device=args.device,
-            save_root=save_root,
-            weight_norm=args.weight_norm,
-            optimizer_type=args.optimizer,
-            reg_lambda=args.reg_lambda_ranking,
-            is_minibatch=is_minibatch,
-            batch_size=args.batch_size
-        )
+    # # Method 2: Ranking Surrogate Loss (Algorithm 3)
+    # if args.method in ["all", "ranking"]:
+    #     print("\nTraining ensemble using ranking surrogate loss (Algorithm 3)...")
+    #     weights_ranking = train_ranking_surrogate(
+    #         X_calib_normalized,  # Must be normalized to [0,1]
+    #         y_calib,
+    #         lr=args.ensemble_lr,
+    #         num_epochs=args.ensemble_epochs,
+    #         device=args.device,
+    #         save_root=save_root,
+    #         weight_norm=args.weight_norm,
+    #         optimizer_type=args.optimizer,
+    #         is_minibatch=is_minibatch,
+    #         batch_size=args.batch_size
+    #     )
         
-        # Save weights and thresholds
-        np.savetxt(f"{save_root}/weights_ranking.csv", weights_ranking, delimiter=",")
+    #     # Save weights and thresholds
+    #     np.savetxt(f"{save_root}/weights_ranking.csv", weights_ranking, delimiter=",")
         
-        # Compute ensemble scores using the learned scoring function
-        # S(x) = sum_k ω_k (g_k(x) - γ_k)
-        ensemble_scores_ranking = X_eval_normalized @ weights_ranking
+    #     # Compute ensemble scores using the learned scoring function
+    #     # S(x) = sum_k ω_k (g_k(x) - γ_k)
+    #     ensemble_scores_ranking = X_eval_normalized @ weights_ranking
         
-        # Add to results for RC curve generation
-        eval_scores_dict["ensemble_ranking"] = ensemble_scores_ranking
-        eval_residuals_dict["ensemble_ranking"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
-        if "ensemble_ranking" not in CF_METHOD_STR_LIST:
-            CF_METHOD_STR_LIST.append("ensemble_ranking")
-            PLOT_SYMBOL_DICT["ensemble_ranking"] = [6, "s", r"$Ensemble_{pairwise-ranking}$", "solid"]
+    #     # Add to results for RC curve generation
+    #     eval_scores_dict["ensemble_ranking"] = ensemble_scores_ranking
+    #     eval_residuals_dict["ensemble_ranking"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+    #     if "ensemble_ranking" not in CF_METHOD_STR_LIST:
+    #         CF_METHOD_STR_LIST.append("ensemble_ranking")
+    #         PLOT_SYMBOL_DICT["ensemble_ranking"] = [6, "s", r"$Ensemble_{pairwise-ranking}$", "solid"]
 
-    if args.method in ["all", "linear"]:
+    if args.method in ["all", "main", "ensemble_linear"]:
         print("\nTraining ensemble using linear combination...")
         weights_linear, tau_linear = train_linear_combination(
             X_calib_normalized if args.normalization != "minmax" else X_calib,
@@ -1813,7 +2437,6 @@ def main(args):
             device=args.device,
             save_root=save_root,
             weight_norm=args.weight_norm,
-            reg_lambda=args.reg_lambda_linear,
             optimizer_type=args.optimizer,
             is_minibatch=is_minibatch,
             batch_size=args.batch_size
@@ -1849,7 +2472,6 @@ def main(args):
             weight_norm=args.weight_norm,
             optimizer_type=args.optimizer,
             alpha=0.5,  # Not used but kept for compatibility
-            reg_lambda=args.reg_lambda_hybrid,
             is_minibatch=is_minibatch,
             batch_size=args.batch_size
         )
@@ -1874,7 +2496,7 @@ def main(args):
     # NEW: AURC Loss Methods (Based on Zhou et al. ICML 2025)
     # ============================================================================
     
-    if args.method in ["all", "aurc", "aurc_linear"]:
+    if args.method in ["all", "main", "ensemble_aurc_linear"]:
         print("\n" + "="*80)
         print("Training ensemble using AURC Loss - Linear (Zhou et al. ICML 2025)")
         print("="*80)
@@ -1886,11 +2508,10 @@ def main(args):
             num_epochs=args.ensemble_epochs,
             device=args.device,
             weight_norm=args.weight_norm,
-            reg_lambda=args.reg_lambda_aurc,
             optimizer_type=args.optimizer,
             save_root=save_root,
-            tau_soft=args.tau_soft,
-            aurc_weight_type=args.aurc_weight_type,
+            tau_soft=tau_soft_linear,
+            aurc_weight_type=aurc_weight_type_linear,
             is_minibatch=is_minibatch,
             batch_size=args.batch_size
         )
@@ -1908,7 +2529,7 @@ def main(args):
             CF_METHOD_STR_LIST.append("ensemble_aurc_linear")
             PLOT_SYMBOL_DICT["ensemble_aurc_linear"] = [4, "D", r"$Ensemble_{AURC-linear}$", "solid"]
     
-    if args.method in ["all", "aurc", "aurc_smooth"]:
+    if args.method in ["all", "main", "ensemble_aurc_smooth"]:
         print("\n" + "="*80)
         print("Training ensemble using AURC Loss - Smooth (Zhou et al. ICML 2025)")
         print("="*80)
@@ -1916,16 +2537,15 @@ def main(args):
         weights_aurc_smooth, gamma_aurc_smooth = train_aurc_with_threshold(
             X_calib_normalized,
             y_calib,
-            beta=args.beta_aurc,
+            beta=beta_aurc_smooth,
             lr=args.ensemble_lr,
             num_epochs=args.ensemble_epochs,
             device=args.device,
             weight_norm=args.weight_norm,
-            reg_lambda=args.reg_lambda_aurc,
             optimizer_type=args.optimizer,
             save_root=save_root,
-            tau_soft=args.tau_soft,
-            aurc_weight_type=args.aurc_weight_type,
+            tau_soft=tau_soft_smooth,
+            aurc_weight_type=aurc_weight_type_smooth,
             is_minibatch=is_minibatch,
             batch_size=args.batch_size
         )
@@ -1935,7 +2555,7 @@ def main(args):
         np.savetxt(f"{save_root}/gamma_aurc_smooth.csv", gamma_aurc_smooth, delimiter=",")
         
         # Compute ensemble scores with tanh transformation
-        ensemble_scores_aurc_smooth = np.tanh((X_eval_normalized - gamma_aurc_smooth) / args.beta_aurc) @ weights_aurc_smooth
+        ensemble_scores_aurc_smooth = np.tanh((X_eval_normalized - gamma_aurc_smooth) / beta_aurc_smooth) @ weights_aurc_smooth
         
         # Add to results
         eval_scores_dict["ensemble_aurc_smooth"] = ensemble_scores_aurc_smooth
@@ -1947,28 +2567,205 @@ def main(args):
     # ============================================================================
     # End of AURC Loss Methods
     # ============================================================================
-        
+
+    # ============================================================================
+    # SELE Loss Methods (Based on Franc, Prusa, Voracek, JMLR 2021)
+    # ============================================================================
+
+    if args.method in ["all", "main", "sele", "ensemble_sele_linear"]:
+        print("\n" + "="*80)
+        print("Training ensemble using SELE Loss - Linear (Franc et al. JMLR 2021)")
+        print("="*80)
+
+        weights_sele_linear = train_sele_loss(
+            X_calib_normalized,
+            y_calib,
+            lr=args.ensemble_lr,
+            num_epochs=args.ensemble_epochs,
+            device=args.device,
+            weight_norm=args.weight_norm,
+            optimizer_type=args.optimizer,
+            save_root=save_root,
+            is_minibatch=is_minibatch,
+            batch_size=args.batch_size,
+            temperature=temp_sele_linear
+        )
+
+        # Save weights
+        np.savetxt(f"{save_root}/weights_sele_linear.csv", weights_sele_linear, delimiter=",")
+
+        # Compute ensemble scores
+        ensemble_scores_sele_linear = X_eval_normalized @ weights_sele_linear
+
+        # Add to results
+        eval_scores_dict["ensemble_sele_linear"] = ensemble_scores_sele_linear
+        eval_residuals_dict["ensemble_sele_linear"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+        if "ensemble_sele_linear" not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append("ensemble_sele_linear")
+            PLOT_SYMBOL_DICT["ensemble_sele_linear"] = [0, "h", r"$Ensemble_{SELE-linear}$", "solid"]
+
+    if args.method in ["all", "main", "sele", "ensemble_sele_smooth"]:
+        print("\n" + "="*80)
+        print("Training ensemble using SELE Loss - Smooth (Franc et al. JMLR 2021)")
+        print("="*80)
+
+        weights_sele_smooth, gamma_sele_smooth = train_sele_with_threshold(
+            X_calib_normalized,
+            y_calib,
+            beta=beta_sele_smooth,
+            lr=args.ensemble_lr,
+            num_epochs=args.ensemble_epochs,
+            device=args.device,
+            weight_norm=args.weight_norm,
+            optimizer_type=args.optimizer,
+            save_root=save_root,
+            is_minibatch=is_minibatch,
+            batch_size=args.batch_size,
+            temperature=temp_sele_smooth
+        )
+
+        # Save weights and thresholds
+        np.savetxt(f"{save_root}/weights_sele_smooth.csv", weights_sele_smooth, delimiter=",")
+        np.savetxt(f"{save_root}/gamma_sele_smooth.csv", gamma_sele_smooth, delimiter=",")
+
+        # Compute ensemble scores with tanh transformation
+        ensemble_scores_sele_smooth = np.tanh((X_eval_normalized - gamma_sele_smooth) / beta_sele_smooth) @ weights_sele_smooth
+
+        # Add to results
+        eval_scores_dict["ensemble_sele_smooth"] = ensemble_scores_sele_smooth
+        eval_residuals_dict["ensemble_sele_smooth"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+        if "ensemble_sele_smooth" not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append("ensemble_sele_smooth")
+            PLOT_SYMBOL_DICT["ensemble_sele_smooth"] = [1, "P", r"$Ensemble_{SELE-smooth}$", "dashed"]
+
+    # ============================================================================
+    # End of SELE Loss Methods
+    # ============================================================================
+
+    # ============================================================================
+    # MLP Selector Baseline (feature-embedding based, BCE)
+    # ============================================================================
+    if args.method in ["all", "main", "mlp_selector"]:
+        print("\n" + "="*80)
+        print("Training MLP selector baseline on feature embeddings")
+        print("="*80)
+
+        cali_binary = ((y_calib + 1.0) / 2.0).astype(np.int64)  # +1 -> 1 (correct), -1 -> 0
+        is_small_cali = args.dataset_name in ("sst2", "caltech")
+        mlp_eval_scores = train_mlp_selector(
+            cali_inputs=cali_logits,
+            cali_labels_binary=cali_binary,
+            eval_inputs=to_use_logits,
+            device=args.device,
+            is_small=is_small_cali,
+            lbfgs_max_iter=500,
+            adam_total_steps=3000,
+            batch_size=1024,
+            lr=1e-3,
+            optimizer_type=args.optimizer,
+            save_root=save_root,
+            dataset_name=args.dataset_name,
+        )
+        eval_scores_dict["mlp_selector"] = mlp_eval_scores
+        eval_residuals_dict["mlp_selector"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+        if "mlp_selector" not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append("mlp_selector")
+            PLOT_SYMBOL_DICT["mlp_selector"] = [9, "*", r"$MLP$", "solid"]
+
+    # ============================================================================
+    # SELE-MLP Baseline (scalar-head MLP trained with the SELE proxy)
+    # ============================================================================
+    if args.method in ["all", "main", "mlp_sele"]:
+        print("\n" + "="*80)
+        print(f"Training SELE-MLP baseline (temperature={temp_mlp_sele})")
+        print("="*80)
+
+        cali_binary = ((y_calib + 1.0) / 2.0).astype(np.int64)  # +1 -> 1 (correct), -1 -> 0
+        # Large cali sets fall back to minibatch Adam ('auto' + is_small=False); the O(N^2)
+        # SELE loss is infeasible in full-batch LBFGS on them. Smaller sets keep full-batch LBFGS.
+        is_small_cali = cali_features.shape[0] < LARGE_CALI_MINIBATCH_THRESHOLD
+        mlp_sele_scores = train_mlp_selector(
+            cali_inputs=cali_logits,
+            cali_labels_binary=cali_binary,
+            eval_inputs=to_use_logits,
+            device=args.device,
+            is_small=is_small_cali,
+            lbfgs_max_iter=500,
+            adam_total_steps=3000,
+            batch_size=1024,
+            lr=1e-3,
+            optimizer_type="auto",
+            save_root=save_root,
+            dataset_name=args.dataset_name,
+            loss_type="sele",
+            temperature=temp_mlp_sele,
+        )
+        eval_scores_dict["mlp_sele"] = mlp_sele_scores
+        eval_residuals_dict["mlp_sele"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+        if "mlp_sele" not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append("mlp_sele")
+            PLOT_SYMBOL_DICT["mlp_sele"] = [3, "X", r"$MLP_{SELE}$", "solid"]
+
+    # ============================================================================
+    # AURC-MLP Baseline (scalar-head MLP trained with the AURC digamma/harmonic/alt estimator)
+    # ============================================================================
+    if args.method in ["all", "main", "mlp_aurc"]:
+        print("\n" + "="*80)
+        print(f"Training AURC-MLP baseline (tau_soft={tau_soft_mlp_aurc}, weight={aurc_weight_type_mlp})")
+        print("="*80)
+
+        cali_binary = ((y_calib + 1.0) / 2.0).astype(np.int64)  # +1 -> 1 (correct), -1 -> 0
+        # Large cali sets fall back to minibatch Adam ('auto' + is_small=False); the O(N^2)
+        # AURC loss is infeasible in full-batch LBFGS on them. Smaller sets keep full-batch LBFGS.
+        is_small_cali = cali_features.shape[0] < LARGE_CALI_MINIBATCH_THRESHOLD
+        mlp_aurc_scores = train_mlp_selector(
+            cali_inputs=cali_logits,
+            cali_labels_binary=cali_binary,
+            eval_inputs=to_use_logits,
+            device=args.device,
+            is_small=is_small_cali,
+            lbfgs_max_iter=500,
+            adam_total_steps=3000,
+            batch_size=1024,
+            lr=1e-3,
+            optimizer_type="auto",
+            save_root=save_root,
+            dataset_name=args.dataset_name,
+            loss_type="aurc",
+            tau_soft=tau_soft_mlp_aurc,
+            aurc_weight_type=aurc_weight_type_mlp,
+        )
+        eval_scores_dict["mlp_aurc"] = mlp_aurc_scores
+        eval_residuals_dict["mlp_aurc"] = calculate_residual(base_model_preds[to_use_indices], to_use_labels)
+        if "mlp_aurc" not in CF_METHOD_STR_LIST:
+            CF_METHOD_STR_LIST.append("mlp_aurc")
+            PLOT_SYMBOL_DICT["mlp_aurc"] = [7, "D", r"$MLP_{AURC}$", "solid"]
+
+    method_name_list = CF_METHOD_STR_LIST.copy()
+    with open("plot_symbol_dict.pkl", "wb") as f:
+        pickle.dump(PLOT_SYMBOL_DICT, f)
+
     # Generate RC curve with all available methods for comprehensive comparison
     method_name_list = CF_METHOD_STR_LIST.copy()
-    
-    # Add any ensemble methods that were trained but might not be in CF_METHOD_STR_LIST
+
+    # Add any learned methods that were trained but might not be in CF_METHOD_STR_LIST
     if args.method == "all":
-        ensemble_methods = ["ensemble_smooth", "ensemble_ranking", "ensemble_hybrid", "ensemble_linear",
-                           "ensemble_aurc_linear", "ensemble_aurc_smooth"]
-    elif args.method == "hybrid":
-        ensemble_methods = ["ensemble_hybrid"]
-    elif args.method == "smooth":
-        ensemble_methods = ["ensemble_smooth"]
-    elif args.method == "ranking":
-        ensemble_methods = ["ensemble_ranking"]
-    elif args.method == "linear":
-        ensemble_methods = ["ensemble_linear"]
-    elif args.method == "aurc":
-        ensemble_methods = ["ensemble_aurc_linear", "ensemble_aurc_smooth"]
-    elif args.method == "aurc_linear":
-        ensemble_methods = ["ensemble_aurc_linear"]
-    elif args.method == "aurc_smooth":
-        ensemble_methods = ["ensemble_aurc_smooth"]
+        ensemble_methods = ["ensemble_smooth", "ensemble_linear",
+                           "ensemble_aurc_linear", "ensemble_aurc_smooth",
+                           "ensemble_sele_linear", "ensemble_sele_smooth",
+                           "mlp_selector", "mlp_sele", "mlp_aurc"]
+    elif args.method == "main":
+        ensemble_methods = ["ensemble_smooth", "ensemble_linear",
+                           "ensemble_aurc_linear", "ensemble_aurc_smooth",
+                           "ensemble_sele_linear", "ensemble_sele_smooth",
+                           "mlp_selector", "mlp_sele", "mlp_aurc"]
+    elif args.method == "sele":
+        ensemble_methods = ["ensemble_sele_linear", "ensemble_sele_smooth"]
+    elif args.method in ["ensemble_smooth", "ensemble_linear",
+                         "ensemble_aurc_linear", "ensemble_aurc_smooth",
+                         "ensemble_sele_linear", "ensemble_sele_smooth",
+                         "mlp_selector", "mlp_sele", "mlp_aurc"]:
+        ensemble_methods = [args.method]
     else:
         ensemble_methods = []
         
@@ -2042,7 +2839,7 @@ if __name__ == "__main__":
         help="Learning rate for ensemble aggregator training."
     )
     parser.add_argument(
-        "--ensemble_epochs", type=int, default=100, 
+        "--ensemble_epochs", type=int, default=10, 
         help="Number of epochs for ensemble aggregator training."
     )
     parser.add_argument(
@@ -2050,7 +2847,7 @@ if __name__ == "__main__":
         help="Device for training (cpu or cuda)."
     )
     parser.add_argument(
-        "--normalization", type=str, default="minmax", choices=["minmax", "sigmoid", "guanchen"],
+        "--normalization", type=str, default="minmax", choices=["minmax", "sigmoid", "median_mad", "mean_std"],
         help="Normalization method"
     )
     parser.add_argument(
@@ -2063,33 +2860,76 @@ if __name__ == "__main__":
         help="Optimizer type for ranking method. Recommendations: adamw (robust), lbfgs (fast convergence), rmsprop (stable)"
     )
     parser.add_argument(
-        "--reg_lambda_smooth", type=float, default=0,
-        help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
-    )
-    parser.add_argument(
-        "--reg_lambda_ranking", type=float, default=0,
-        help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
-    )
-    parser.add_argument(
-        "--reg_lambda_hybrid", type=float, default=0,
-        help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
-    )
-    parser.add_argument(
-        "--reg_lambda_linear", type=float, default=0,
-        help="L2 regularization coefficient for omega weights. Pulls weights towards uniform distribution 1/K."
-    )
-    parser.add_argument(
-        "--reg_lambda_aurc", type=float, default=0,
-        help="L2 regularization coefficient for AURC loss methods. Pulls weights towards uniform distribution 1/K."
-    )
-    parser.add_argument(
         "--tau_soft", type=float, default=0.1,
         help="Temperature parameter for soft ranking in AURC loss. Smaller = sharper ranking approximation."
     )
     parser.add_argument(
-        "--aurc_weight_type", type=str, default="digamma", 
+        "--tau_soft_linear", type=float, default=None,
+        help="Variant-specific tau_soft for AURC linear. Falls back to --tau_soft."
+    )
+    parser.add_argument(
+        "--tau_soft_smooth", type=float, default=None,
+        help="Variant-specific tau_soft for AURC smooth. Falls back to --tau_soft."
+    )
+    parser.add_argument(
+        "--aurc_weight_type", type=str, default="alternative",
         choices=["digamma", "harmonic", "alternative"],
         help="AURC weight computation method: digamma (exact), harmonic (approximation), alternative (lower bound)"
+    )
+    parser.add_argument(
+        "--aurc_weight_type_linear", type=str, default=None,
+        choices=["digamma", "harmonic", "alternative"],
+        help="Variant-specific AURC weight type for AURC linear. Falls back to --aurc_weight_type."
+    )
+    parser.add_argument(
+        "--aurc_weight_type_smooth", type=str, default=None,
+        choices=["digamma", "harmonic", "alternative"],
+        help="Variant-specific AURC weight type for AURC smooth. Falls back to --aurc_weight_type."
+    )
+    parser.add_argument(
+        "--beta_sele", type=float, default=1.0,
+        help="Temperature parameter for the smooth SELE tanh transform; variant-specific values can override it."
+    )
+    parser.add_argument(
+        "--temp_sele", type=float, default=1.0,
+        help="Temperature parameter for SELE softplus smoothing; variant-specific values can override it."
+    )
+    parser.add_argument(
+        "--beta_aurc_linear", type=float, default=None,
+        help="Variant-specific beta for AURC linear. Only used for bookkeeping; falls back to --beta_aurc."
+    )
+    parser.add_argument(
+        "--beta_aurc_smooth", type=float, default=None,
+        help="Variant-specific beta for AURC smooth. Falls back to --beta_aurc."
+    )
+    parser.add_argument(
+        "--beta_sele_linear", type=float, default=None,
+        help="Variant-specific beta for the SELE linear family. Currently only kept for compatibility; falls back to --beta_sele."
+    )
+    parser.add_argument(
+        "--beta_sele_smooth", type=float, default=None,
+        help="Variant-specific beta for the SELE smooth tanh transform. Falls back to --beta_sele."
+    )
+    parser.add_argument(
+        "--temp_sele_linear", type=float, default=None,
+        help="Variant-specific temperature for the SELE linear softplus surrogate. Falls back to --temp_sele."
+    )
+    parser.add_argument(
+        "--temp_sele_smooth", type=float, default=None,
+        help="Variant-specific temperature for the SELE smooth softplus surrogate. Falls back to --temp_sele."
+    )
+    parser.add_argument(
+        "--temp_mlp_sele", type=float, default=None,
+        help="SELE softplus temperature for the SELE-MLP baseline. Falls back to --temp_sele."
+    )
+    parser.add_argument(
+        "--tau_soft_mlp_aurc", type=float, default=None,
+        help="Soft-rank temperature for the AURC-MLP baseline. Falls back to --tau_soft."
+    )
+    parser.add_argument(
+        "--aurc_weight_type_mlp", type=str, default=None,
+        choices=["digamma", "harmonic", "alternative"],
+        help="AURC weight type for the AURC-MLP baseline (digamma/harmonic/alternative). Falls back to --aurc_weight_type."
     )
     parser.add_argument(
         "--dataset_name", type=str, default="imagenet")
@@ -2097,8 +2937,20 @@ if __name__ == "__main__":
         "--mode", type=str, default="val")
     parser.add_argument(
         "--method", type=str, default="all",
-        choices=["all", "smooth", "ranking", "hybrid", "linear", "aurc", "aurc_linear", "aurc_smooth"],
-        help="Which ensemble method(s) to train. 'aurc' trains both AURC variants."
+        choices=["all", "main", "sele",
+                 "ensemble_smooth", "ensemble_linear",
+                 "ensemble_aurc_linear", "ensemble_aurc_smooth",
+                 "ensemble_sele_linear", "ensemble_sele_smooth",
+                 "mlp_selector", "mlp_sele", "mlp_aurc"],
+        help="Which method(s) to train. 'main' trains all 6 ensemble variants + mlp_selector/mlp_sele/mlp_aurc."
+    )
+    parser.add_argument(
+        "--seed", type=int, default=42,
+        help="Random seed for data split and training."
+    )
+    parser.add_argument(
+        "--repeat", type=int, default=None,
+        help="Optional repeat index (used to separate outputs when averaging)."
     )
     parser.add_argument(
         "--save_root", type=str, default="/scratch.global/chen8596/check"
