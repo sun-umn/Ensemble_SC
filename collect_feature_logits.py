@@ -11,12 +11,11 @@
     One can modify the related part and adjust to other datasets/models.
 """
 
-import sys, os
-dir_path = os.path.abspath(".")
-sys.path.append(dir_path)
+import os
+import argparse
 
-# === Env Imports ===
-import argparse, torch, torchvision
+import torch
+import torchvision
 from torchvision import transforms
 from torch.utils.data import DataLoader
 import timm
@@ -34,11 +33,11 @@ NUM_WORKER = 4
 
 
 def main(args):
-    device = torch.device("cuda")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.float
 
     # Directory to save the collected data
-    save_root = os.path.join(".", "collected_data")
+    save_root = args.save_dir
     os.makedirs(save_root, exist_ok=True)
     
     # ==== Change here if you want to experiment with a different dataset ===
@@ -57,7 +56,7 @@ def main(args):
 
     # ==== Change here if you want to experiment with a different pretrained mode ===
     # Load pretrained model
-    model_name = "eva_giant_patch14_224.clip_ft_in1k"
+    model_name = args.model
     classifier_model = timm.create_model(
         model_name, pretrained=True
     )
@@ -75,7 +74,6 @@ def main(args):
     # === Collect data ===
     with torch.no_grad():
         for batch_idx, (inputs, labels) in enumerate(loader_val):
-            print("Collecting batch {}".format(batch_idx+1))
 
             inputs = inputs.to(device, dtype=dtype)
             pred_logits = classifier_model(inputs)
@@ -104,13 +102,18 @@ def main(args):
 
 if __name__ == "__main__":
 
-    print("Collecting logits (for future SC analysis).")
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--dataset_dir", dest="dataset_dir", type=str,
-        default="C:\\Users\\Liang\\dataset\\ImageNet",
-        help="Path to the imagenet (val) set."
+        "--dataset_dir", dest="dataset_dir", type=str, required=True,
+        help="Path to the ImageNet-2012 root (the val split is used)."
+    )
+    parser.add_argument(
+        "--model", type=str, default="eva_giant_patch14_224.clip_ft_in1k",
+        help="timm model name."
+    )
+    parser.add_argument(
+        "--save_dir", type=str, default="./collected_data",
+        help="Where to write the .npy files that main.py --data_dir reads."
     )
     args = parser.parse_args()
     main(args)
-    print("Completed.")
