@@ -269,7 +269,7 @@ def main(args):
     # ============================================================================
 
     # ============================================================================
-    # SELE Loss Methods (Based on Franc, Prusa, Voracek, JMLR 2021)
+    # SELE Loss Methods (Based on Franc, Prusa, Voracek, JMLR 2023)
     # ============================================================================
 
     if args.method in ["all", "main", "sele", "sele_scr"]:

@@ -463,7 +463,7 @@ def train_sele_scr(scores_matrix, y_true, lr=1e-3, num_epochs=100, device='cpu',
     """
     Train ensemble using SELE Loss - Linear Combination.
 
-    Minimizes the smooth SELE proxy (Eq. 27 from Franc et al. JMLR 2021):
+    Minimizes the smooth SELE proxy (Eq. 27 from Franc et al. JMLR 2023):
         ψ_sele,T = (1/n²) Σ_i Σ_j ℓ_i · T log(1 + exp((conf_i - conf_j) / T))
 
     where conf = X @ ω is the ensemble confidence score.
