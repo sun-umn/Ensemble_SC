@@ -452,8 +452,7 @@ if __name__ == "__main__":
     
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--data_dir", dest="data_dir", type=str,
-        default="/scratch.global/zhan9381/EnsembleSC/collecteddata/ImageNet/collected_data",
+        "--data_dir", dest="data_dir", type=str, required=True,
         help="Folder where the collected logits data are located."
     )
     parser.add_argument(
@@ -588,7 +587,7 @@ if __name__ == "__main__":
         help="Optional repeat index (used to separate outputs when averaging)."
     )
     parser.add_argument(
-        "--save_root", type=str, default="/scratch.global/chen8596/check"
+        "--save_root", type=str, default="./results"
     )
     parser.add_argument("--function_list", nargs="+", default=None,
                     help="list of functions, e.g. --function_list max_logit max_sr doctor")
