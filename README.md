@@ -115,6 +115,31 @@ Each run writes to `--save_root`:
 
 <!-- TODO: BibTeX entry. -->
 
+## Acknowledgements
+
+The SELE loss used by SELE-SCR, SELE-SLR, and SELE-MLP is from Franc et al. (2023),
+and the AURC estimator used by AURC-SCR, AURC-SLR, and AURC-MLP is from Zhou et al.
+(2025). Please cite them as well if you use these losses:
+
+```bibtex
+@article{franc2023optimal,
+  title   = {Optimal Strategies for Reject Option Classifiers},
+  author  = {Franc, Vojtech and Prusa, Daniel and Voracek, Vaclav},
+  journal = {Journal of Machine Learning Research},
+  volume  = {24},
+  number  = {11},
+  pages   = {1--49},
+  year    = {2023}
+}
+
+@inproceedings{zhou2025novel,
+  title     = {A Novel Characterization of the Population Area Under the Risk Coverage Curve ({AURC}) and Rates of Finite Sample Estimators},
+  author    = {Zhou, Han and Van Landeghem, Jordy and Popordanoska, Teodora and Blaschko, Matthew B.},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2025}
+}
+```
+
 ## License
 
-See [LICENSE](LICENSE).
+This code is released under the [MIT License](LICENSE).
